@@ -19,7 +19,7 @@ import { SkipThrottle, ThrottlerGuard } from '@nestjs/throttler';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
 import { RequestContext } from '../services/auth-audit.service';
-import { REFRESH_COOKIE } from '../constants/auth.constants';
+import { ACCESS_COOKIE, REFRESH_COOKIE } from '../constants/auth.constants';
 import { CookieService } from '../services/cookie.service';
 import { Public } from '../decorators/public.decorator';
 import { CsrfGuard } from '../guards/csrf.guard';
@@ -197,12 +197,14 @@ export class LoginController {
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({
     summary: 'Rotate the token pair',
-    description: 'Reads the refresh_token cookie only. No body.',
+    description:
+      'Reads the refresh_token cookie only. No body. Every refresh token is single-use: it is revoked on the server when rotated. Presenting an already used (or revoked) refresh token revokes the whole token family and answers 401.',
   })
   @ApiNoContentResponse({ description: 'New cookies are set.' })
   @ApiResponse({
     status: 401,
-    description: 'Invalid session.',
+    description:
+      'Invalid, expired, revoked or reused refresh token, or the user is no longer active.',
     content: problemContent,
   })
   @ApiResponse({
@@ -230,12 +232,30 @@ export class LoginController {
   @SkipThrottle({ login: true, refresh: true })
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({
-    summary: 'Clear the auth cookies',
+    summary: 'Log out: revoke the session on the server and clear the cookies',
     description:
-      'Always 204, with or without valid cookies. Tokens are not revoked on the server.',
+      'Revokes the refresh-token family of the presented access_token / refresh_token cookies on the server, then clears both cookies. 204 with or without valid cookies; missing or invalid tokens are ignored.',
   })
-  @ApiNoContentResponse({ description: 'Cookies cleared.' })
-  logout(@Res({ passthrough: true }) reply: FastifyReply): void {
+  @ApiNoContentResponse({
+    description: 'Session revoked on the server; cookies cleared.',
+  })
+  @ApiResponse({
+    status: 503,
+    description:
+      'The session could not be revoked. Cookies are kept: retry the logout.',
+    content: problemContent,
+  })
+  async logout(
+    @Req() request: FastifyRequest,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ): Promise<void> {
+    await this.session.logout(
+      {
+        access: this.cookies.read(request, ACCESS_COOKIE),
+        refresh: this.cookies.read(request, REFRESH_COOKIE),
+      },
+      context(request),
+    );
     this.cookies.clear(reply);
   }
 }

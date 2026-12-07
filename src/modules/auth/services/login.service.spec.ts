@@ -20,7 +20,7 @@ import { LoginFailureLimiter } from './login-failure-limiter.service';
 import { LoginService } from './login.service';
 import { MailService } from './mail.service';
 import { PasswordService } from './password.service';
-import { TokenService } from './token.service';
+import { RefreshSessionService } from './refresh-session.service';
 
 const PASSWORD = 'Passw0rd-unit';
 const ctx = { ip: '1.1.1.1', requestId: 'req-1' };
@@ -44,6 +44,7 @@ function build(settings: Record<string, string> = {}) {
     email: 'a@b.co',
     passwordHash: `hash:${PASSWORD}`,
     status: UserStatus.ACTIVE,
+    tokenVersion: 3,
   };
   const users = new Map<string, Row>([[user.id, user]]);
   const attempts = new Map<string, Row>();
@@ -88,8 +89,8 @@ function build(settings: Record<string, string> = {}) {
     ),
     hash: jest.fn().mockResolvedValue('hash:dummy-never-matches'),
   };
-  const tokens = {
-    issuePair: jest.fn().mockResolvedValue({ access: 'acc', refresh: 'ref' }),
+  const sessions = {
+    start: jest.fn().mockResolvedValue({ access: 'acc', refresh: 'ref' }),
   };
   const mail = {
     sendLoginOtp: jest.fn().mockResolvedValue(undefined),
@@ -107,7 +108,7 @@ function build(settings: Record<string, string> = {}) {
     dataSource as never,
     usersService as unknown as UsersService,
     passwords as unknown as PasswordService,
-    tokens as unknown as TokenService,
+    sessions as unknown as RefreshSessionService,
     mail as unknown as MailService,
     config as unknown as ConfigService,
     limiter,
@@ -123,7 +124,7 @@ function build(settings: Record<string, string> = {}) {
     dataSource,
     usersService,
     passwords,
-    tokens,
+    sessions,
     mail,
     audit,
     limiter,
@@ -181,7 +182,7 @@ describe('LoginService.login', () => {
         kind: 'tokens',
         tokens: { access: 'acc', refresh: 'ref' },
       });
-      expect(h.tokens.issuePair).toHaveBeenCalledWith('user-1');
+      expect(h.sessions.start).toHaveBeenCalledWith('user-1', 3);
       expect(h.dataSource.transaction).not.toHaveBeenCalled();
       expect(h.mail.sendLoginOtp).not.toHaveBeenCalled();
     });
@@ -200,7 +201,7 @@ describe('LoginService.login', () => {
 
     it('does not sign anything when signing fails (503)', async () => {
       const h = direct();
-      h.tokens.issuePair.mockRejectedValue(new ServiceUnavailableException());
+      h.sessions.start.mockRejectedValue(new ServiceUnavailableException());
 
       await expect(h.service.login(credentials(), ctx)).rejects.toBeInstanceOf(
         ServiceUnavailableException,
@@ -322,7 +323,7 @@ describe('LoginService.login', () => {
       expect(attempt.secretHash).toMatch(/^[0-9a-f]{64}$/);
       expect(attempt.secretHash).not.toContain(code);
       expect(attemptId).toBe(attempt.id);
-      expect(h.tokens.issuePair).not.toHaveBeenCalled();
+      expect(h.sessions.start).not.toHaveBeenCalled();
     });
 
     it('returns the challenge shape and no secret', async () => {
@@ -509,7 +510,7 @@ describe('LoginService.confirm', () => {
       // Even the correct code is now refused, with 429.
       const next = await failure(h.service.confirm({ attemptId, code }, ctx));
       expect(statusOf(next)).toBe(429);
-      expect(h.tokens.issuePair).not.toHaveBeenCalled();
+      expect(h.sessions.start).not.toHaveBeenCalled();
     });
 
     it('rejects an expired attempt without touching the counter', async () => {
@@ -554,7 +555,7 @@ describe('LoginService.confirm', () => {
       expect(attempt.consumedReason).toBe(
         LoginAttemptConsumedReason.USER_INACTIVE,
       );
-      expect(h.tokens.issuePair).not.toHaveBeenCalled();
+      expect(h.sessions.start).not.toHaveBeenCalled();
     });
 
     it('does not count a link token submitted for an OTP attempt', async () => {
@@ -569,9 +570,7 @@ describe('LoginService.confirm', () => {
 
     it('keeps the attempt usable when signing fails (503)', async () => {
       const { h, attemptId, code, attempt } = await otpLogin();
-      h.tokens.issuePair.mockRejectedValueOnce(
-        new ServiceUnavailableException(),
-      );
+      h.sessions.start.mockRejectedValueOnce(new ServiceUnavailableException());
 
       await expect(
         h.service.confirm({ attemptId, code }, ctx),

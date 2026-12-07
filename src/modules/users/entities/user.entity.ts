@@ -74,6 +74,13 @@ export class User {
   @Column({ name: 'photo_key', type: 'varchar', length: 512, nullable: true })
   photoKey!: string | null;
 
+  /**
+   * Embedded in every token. Incrementing it invalidates all existing
+   * sessions of the user ("log out from all devices").
+   */
+  @Column({ name: 'token_version', type: 'int', default: 0 })
+  tokenVersion!: number;
+
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
   createdAt!: Date;
 

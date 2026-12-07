@@ -55,7 +55,7 @@ describe('UsersService profile reads', () => {
 
     expect(findOne).toHaveBeenCalledWith({
       where: { id: UUID },
-      select: { id: true, status: true },
+      select: { id: true, status: true, tokenVersion: true },
     });
   });
 

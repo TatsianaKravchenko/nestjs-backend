@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-argument */
+/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call */
 import { ValidationPipe } from '@nestjs/common';
 import {
   FastifyAdapter,
@@ -88,6 +88,22 @@ async function createApp(env: Record<string, string> = {}, failMail = false) {
   return { app, sent, config: settings };
 }
 
+/**
+ * An app created inside one test. It is closed in `afterEach` even when an
+ * assertion fails first; an app left open keeps Jest from exiting.
+ */
+const inlineApps: TestApp[] = [];
+async function inlineApp(env: Record<string, string> = {}, failMail = false) {
+  const created = await createApp(env, failMail);
+  inlineApps.push(created.app);
+  return created;
+}
+afterEach(async () => {
+  await Promise.all(
+    inlineApps.splice(0).map((app) => app.close().catch(() => undefined)),
+  );
+});
+
 async function createUser(app: TestApp, status = 'active') {
   const email = uniqueEmail();
   const rows: { id: string }[] = await app.db.query(
@@ -166,9 +182,13 @@ describe('Auth login (e2e)', () => {
         iat: expect.any(Number),
         exp: expect.any(Number),
         token_use: 'access',
+        jti: expect.any(String),
+        fid: refresh.fid,
+        tv: 0,
       });
       expect(access.exp - access.iat).toBe(900);
-      expect(refresh).toMatchObject({ sub: id, token_use: 'refresh' });
+      expect(refresh).toMatchObject({ sub: id, token_use: 'refresh', tv: 0 });
+      expect(refresh.jti).not.toBe(access.jti);
       expect(refresh.exp - refresh.iat).toBe(2592000);
     });
 
@@ -240,7 +260,6 @@ describe('Auth login (e2e)', () => {
 
     it('rotates the pair from the refresh cookie without a body (204)', async () => {
       const user = await signedIn();
-      await new Promise((r) => setTimeout(r, 1100));
 
       const res = await post(
         ctx.app,
@@ -258,6 +277,136 @@ describe('Auth login (e2e)', () => {
         token_use: 'access',
       });
       expect(cookieLine(res, 'refresh_token')).toContain('Path=/auth/refresh');
+    });
+
+    const sessionRows = (userId: string) =>
+      ctx.app.db.query(
+        'SELECT id, family_id, revoked_at FROM refresh_sessions WHERE user_id = $1 ORDER BY created_at',
+        [userId],
+      );
+    const refreshWith = (refresh: string) =>
+      post(
+        ctx.app,
+        '/auth/refresh',
+        undefined,
+        asCookie('refresh_token', refresh),
+      );
+
+    it('stores a refresh session at login, keyed by the token jti', async () => {
+      const user = await signedIn();
+
+      const rows = await sessionRows(user.id);
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0].revoked_at).toBeNull();
+      const token = claims(user.refresh);
+      expect(rows[0].id).toBe(token.jti);
+      expect(rows[0].family_id).toBe(token.fid);
+      expect(token.tv).toBe(0);
+    });
+
+    it('rotates: revokes the used token, keeps the family, issues a new jti', async () => {
+      const user = await signedIn();
+
+      const first = await refreshWith(user.refresh);
+      const second = await refreshWith(cookieValue(first, 'refresh_token'));
+
+      expect(first.statusCode).toBe(204);
+      expect(second.statusCode).toBe(204);
+      const [a, b, c] = [
+        claims(user.refresh),
+        claims(cookieValue(first, 'refresh_token')),
+        claims(cookieValue(second, 'refresh_token')),
+      ];
+      expect(new Set([a.jti, b.jti, c.jti]).size).toBe(3);
+      expect(new Set([a.fid, b.fid, c.fid]).size).toBe(1);
+      const rows = await sessionRows(user.id);
+      expect(rows.map((r) => r.revoked_at !== null)).toEqual([
+        true,
+        true,
+        false,
+      ]);
+    });
+
+    it('answers 401 for a used refresh token and revokes the whole family', async () => {
+      const user = await signedIn();
+      const rotated = await refreshWith(user.refresh);
+      const newer = cookieValue(rotated, 'refresh_token');
+
+      const replay = await refreshWith(user.refresh);
+      const afterBreach = await refreshWith(newer);
+
+      expect(rotated.statusCode).toBe(204);
+      expect(replay.statusCode).toBe(401);
+      expect(replay.json()).toMatchObject({ code: 'invalid_session' });
+      expect(replay.headers['set-cookie']).toBeUndefined();
+      // The token issued by the legitimate rotation is dead too.
+      expect(afterBreach.statusCode).toBe(401);
+      const rows = await sessionRows(user.id);
+      expect(rows).toHaveLength(2);
+      expect(rows.every((r) => r.revoked_at !== null)).toBe(true);
+    });
+
+    it('revokes only the breached family, not the other devices of the user', async () => {
+      const user = await signedIn();
+      const other = await login(ctx.app, user.email);
+      const otherRefresh = cookieValue(other, 'refresh_token');
+      await refreshWith(user.refresh);
+
+      const replay = await refreshWith(user.refresh);
+      const otherDevice = await refreshWith(otherRefresh);
+
+      expect(replay.statusCode).toBe(401);
+      expect(otherDevice.statusCode).toBe(204);
+    });
+
+    it('lets only one of two concurrent refreshes with the same token succeed', async () => {
+      const user = await signedIn();
+
+      const results = await Promise.all([
+        refreshWith(user.refresh),
+        refreshWith(user.refresh),
+      ]);
+
+      const codes = results.map((r) => r.statusCode).sort();
+      expect(codes).toEqual([204, 401]);
+    });
+
+    it('answers 401 for a validly signed refresh token that was never stored', async () => {
+      const user = await signedIn();
+      await ctx.app.db.query(
+        'DELETE FROM refresh_sessions WHERE user_id = $1',
+        [user.id],
+      );
+
+      const res = await refreshWith(user.refresh);
+
+      expect(res.statusCode).toBe(401);
+    });
+
+    it('answers 401 for an unused refresh session that has expired', async () => {
+      const user = await signedIn();
+      await ctx.app.db.query(
+        "UPDATE refresh_sessions SET expires_at = now() - interval '1 minute' WHERE user_id = $1",
+        [user.id],
+      );
+
+      const res = await refreshWith(user.refresh);
+
+      expect(res.statusCode).toBe(401);
+    });
+
+    it('answers 401 after the token version was incremented (logout everywhere)', async () => {
+      const user = await signedIn();
+      await ctx.app.db.query(
+        'UPDATE users SET token_version = token_version + 1 WHERE id = $1',
+        [user.id],
+      );
+
+      const res = await refreshWith(user.refresh);
+
+      expect(res.statusCode).toBe(401);
+      expect(res.json()).toMatchObject({ code: 'invalid_session' });
     });
 
     it.each([
@@ -359,9 +508,11 @@ describe('Auth login (e2e)', () => {
       expect(setCookies(res)).toHaveLength(2);
     });
 
-    it('does not revoke a refresh token on the server', async () => {
+    it('revokes the refresh token on the server: refresh after logout is 401', async () => {
       const user = await signedIn();
-      await post(ctx.app, '/auth/logout');
+      await post(ctx.app, '/auth/logout', undefined, {
+        cookie: `access_token=${user.access}; refresh_token=${user.refresh}`,
+      });
 
       const res = await post(
         ctx.app,
@@ -370,7 +521,57 @@ describe('Auth login (e2e)', () => {
         asCookie('refresh_token', user.refresh),
       );
 
-      expect(res.statusCode).toBe(204);
+      expect(res.statusCode).toBe(401);
+      expect(res.json()).toMatchObject({ code: 'invalid_session' });
+      const rows: { revoked_at: Date | null }[] = await ctx.app.db.query(
+        'SELECT revoked_at FROM refresh_sessions WHERE user_id = $1',
+        [user.id],
+      );
+      expect(rows.every((r) => r.revoked_at !== null)).toBe(true);
+    });
+
+    it('revokes the family from the access cookie alone (the refresh cookie is path-scoped)', async () => {
+      const user = await signedIn();
+      const rotated = await post(
+        ctx.app,
+        '/auth/refresh',
+        undefined,
+        asCookie('refresh_token', user.refresh),
+      );
+      const latest = cookieValue(rotated, 'refresh_token');
+
+      const out = await post(
+        ctx.app,
+        '/auth/logout',
+        undefined,
+        asCookie('access_token', cookieValue(rotated, 'access_token')),
+      );
+      const res = await post(
+        ctx.app,
+        '/auth/refresh',
+        undefined,
+        asCookie('refresh_token', latest),
+      );
+
+      expect(out.statusCode).toBe(204);
+      expect(res.statusCode).toBe(401);
+    });
+
+    it('logs out only the current device', async () => {
+      const user = await signedIn();
+      const other = await login(ctx.app, user.email);
+
+      await post(ctx.app, '/auth/logout', undefined, {
+        cookie: `access_token=${user.access}; refresh_token=${user.refresh}`,
+      });
+      const otherDevice = await post(
+        ctx.app,
+        '/auth/refresh',
+        undefined,
+        asCookie('refresh_token', cookieValue(other, 'refresh_token')),
+      );
+
+      expect(otherDevice.statusCode).toBe(204);
     });
   });
 
@@ -393,6 +594,22 @@ describe('Auth login (e2e)', () => {
       );
 
       expect(roles.statusCode).toBe(403);
+    });
+
+    it('answers 401 for an access token issued before the token version changed', async () => {
+      const { id, email } = await createUser(ctx.app);
+      const res = await login(ctx.app, email);
+      const access = asCookie('access_token', cookieValue(res, 'access_token'));
+      expect((await adminRoles(access)).statusCode).toBe(403);
+
+      await ctx.app.db.query(
+        'UPDATE users SET token_version = token_version + 1 WHERE id = $1',
+        [id],
+      );
+      const after = await adminRoles(access);
+
+      expect(after.statusCode).toBe(401);
+      expect(after.json()).toMatchObject({ code: 'invalid_session' });
     });
 
     it('answers 401 invalid_session without a cookie or with a refresh token', async () => {
@@ -491,7 +708,7 @@ describe('Auth login (e2e)', () => {
 
   describe('cross-site cookies', () => {
     it('uses SameSite=None; Secure when configured', async () => {
-      const ctx = await createApp({ AUTH_COOKIE_CROSS_SITE: 'true' });
+      const ctx = await inlineApp({ AUTH_COOKIE_CROSS_SITE: 'true' });
       const { email } = await createUser(ctx.app);
 
       const res = await login(ctx.app, email, PASSWORD, {
@@ -513,7 +730,7 @@ describe('Auth login (e2e)', () => {
 
   describe('rate limiting', () => {
     it('answers 429 once the login limit per IP is exceeded', async () => {
-      const ctx = await createApp({
+      const ctx = await inlineApp({
         LOGIN_THROTTLE_LIMIT: '2',
         LOGIN_THROTTLE_TTL: '60000',
       });
@@ -529,7 +746,7 @@ describe('Auth login (e2e)', () => {
     });
 
     it('blocks an email and IP pair after 5 failed checks, then recovers for others', async () => {
-      const ctx = await createApp();
+      const ctx = await inlineApp();
       const victim = await createUser(ctx.app);
       const other = await createUser(ctx.app);
 
@@ -550,25 +767,24 @@ describe('Auth login (e2e)', () => {
     });
 
     it('answers 429 once the refresh limit per IP is exceeded', async () => {
-      const ctx = await createApp({
+      const ctx = await inlineApp({
         REFRESH_THROTTLE_LIMIT: '2',
         REFRESH_THROTTLE_TTL: '60000',
       });
       const { email } = await createUser(ctx.app);
-      const refresh = cookieValue(await login(ctx.app, email), 'refresh_token');
+      let refresh = cookieValue(await login(ctx.app, email), 'refresh_token');
 
+      // Refresh tokens are single-use: each call presents the latest one.
       const statuses: number[] = [];
       for (let i = 0; i < 3; i++) {
-        statuses.push(
-          (
-            await post(
-              ctx.app,
-              '/auth/refresh',
-              undefined,
-              asCookie('refresh_token', refresh),
-            )
-          ).statusCode,
+        const res = await post(
+          ctx.app,
+          '/auth/refresh',
+          undefined,
+          asCookie('refresh_token', refresh),
         );
+        statuses.push(res.statusCode);
+        if (res.statusCode === 204) refresh = cookieValue(res, 'refresh_token');
       }
 
       expect(statuses).toEqual([204, 204, 429]);
@@ -971,7 +1187,7 @@ describe('Auth login (e2e)', () => {
 
   describe('delivery failure', () => {
     it('keeps the attempt and answers 503 with retry data but no secret', async () => {
-      const ctx = await createApp(
+      const ctx = await inlineApp(
         {
           LOGIN_EMAIL_CONFIRMATION_ENABLED: 'true',
           LOGIN_EMAIL_CONFIRMATION_METHOD: 'otp',

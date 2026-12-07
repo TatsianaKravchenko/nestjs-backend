@@ -40,7 +40,8 @@ import { ConfirmationMethod } from '../entities/registration-attempt.entity';
 import { LoginFailureLimiter } from './login-failure-limiter.service';
 import { MailService } from './mail.service';
 import { PasswordService } from './password.service';
-import { TokenPair, TokenService } from './token.service';
+import { RefreshSessionService } from './refresh-session.service';
+import { TokenPair } from './token.service';
 
 export interface ChallengeResponse {
   confirmationRequired: true;
@@ -94,7 +95,7 @@ export class LoginService {
     private readonly dataSource: DataSource,
     private readonly usersService: UsersService,
     private readonly passwords: PasswordService,
-    private readonly tokens: TokenService,
+    private readonly sessions: RefreshSessionService,
     private readonly mail: MailService,
     private readonly config: ConfigService,
     private readonly limiter: LoginFailureLimiter,
@@ -139,7 +140,9 @@ export class LoginService {
     this.limiter.reset(limiterKey);
 
     if (!this.confirmationEnabled()) {
-      const tokens = await this.tokens.issuePair(user.id);
+      const tokens = await this.db(ctx, () =>
+        this.sessions.start(user.id, user.tokenVersion),
+      );
       this.audit.info('login.success', {
         userId: user.id,
         challenge: 'none',
@@ -405,7 +408,11 @@ export class LoginService {
     }
 
     // Signed before the commit: a signing failure rolls back and the attempt stays usable.
-    const tokens = await this.tokens.issuePair(user.id);
+    const tokens = await this.sessions.start(
+      user.id,
+      user.tokenVersion,
+      manager,
+    );
     this.consume(attempt, LoginAttemptConsumedReason.CONFIRMED);
     await manager.save(attempt);
     return { kind: 'ok', userId: user.id, attemptId: attempt.id, tokens };

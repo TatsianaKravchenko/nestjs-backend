@@ -58,6 +58,10 @@ export const TokenFailureReason = {
   TokenUse: 'token_use',
   Missing: 'missing',
   UserInactive: 'user_inactive',
+  TokenVersion: 'token_version',
+  UnknownSession: 'unknown_session',
+  SessionExpired: 'session_expired',
+  ReuseDetected: 'reuse_detected',
 } as const;
 export type TokenFailureReason =
   (typeof TokenFailureReason)[keyof typeof TokenFailureReason];

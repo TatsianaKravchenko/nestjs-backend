@@ -17,12 +17,19 @@ export class UsersService {
     return email.trim().toLowerCase();
   }
 
-  /** Only what an authentication check needs: the id and the status. */
-  findAuthState(id: string): Promise<Pick<User, 'id' | 'status'> | null> {
+  /** Only what an authentication check needs: the id, the status and the token version. */
+  findAuthState(
+    id: string,
+  ): Promise<Pick<User, 'id' | 'status' | 'tokenVersion'> | null> {
     return this.users.findOne({
       where: { id },
-      select: { id: true, status: true },
+      select: { id: true, status: true, tokenVersion: true },
     });
+  }
+
+  /** Invalidates every token issued so far for the user. */
+  async incrementTokenVersion(id: string): Promise<void> {
+    await this.users.increment({ id }, 'tokenVersion', 1);
   }
 
   /** Profile read: only the allow-listed columns are selected. */
