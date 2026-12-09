@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-argument,@typescript-eslint/no-unsafe-return */
 import { ValidationPipe } from '@nestjs/common';
+import { applyGlobalPrefix } from '@/core/http/http-setup';
 import {
   FastifyAdapter,
   NestFastifyApplication,
@@ -90,6 +91,7 @@ describe('Transformation history (e2e)', () => {
     const created = moduleRef.createNestApplication<NestFastifyApplication>(
       new FastifyAdapter({ routerOptions: { maxParamLength: 256 } }),
     ) as TestApp;
+    applyGlobalPrefix(created);
     created.useGlobalPipes(new ValidationPipe({ whitelist: true }));
     created.useGlobalFilters(new ProblemDetailsExceptionFilter());
     await created.init();
@@ -156,7 +158,7 @@ describe('Transformation history (e2e)', () => {
   const getSelf = async (as?: string, query = '', target: TestApp = app) =>
     target.inject({
       method: 'GET',
-      url: `/transformations/history${query}`,
+      url: `/api/transformations/history${query}`,
       headers: await cookieOf(as),
     });
 
@@ -168,7 +170,7 @@ describe('Transformation history (e2e)', () => {
   ) =>
     target.inject({
       method: 'GET',
-      url: `/admin/users/${userId}/transformations/history${query}`,
+      url: `/api/admin/users/${userId}/transformations/history${query}`,
       headers: await cookieOf(as),
     });
 

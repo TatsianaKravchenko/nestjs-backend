@@ -15,7 +15,7 @@ import {
 
 describe('deletion support', () => {
   it('builds a path-only status URL', () => {
-    expect(statusUrl('u-1')).toBe('/users/u-1/deletion-status');
+    expect(statusUrl('u-1')).toBe('/api/users/u-1/deletion-status');
   });
 
   it('creates 32-hex job ids and unique unroutable tombstones', () => {
@@ -34,7 +34,7 @@ describe('deletion support', () => {
     } as never);
     expect(body).toEqual({
       jobId: 'a'.repeat(32),
-      statusUrl: '/users/u/deletion-status',
+      statusUrl: '/api/users/u/deletion-status',
       status: 'queued',
     });
     expect(body.statusUrl).not.toContain(body.jobId);

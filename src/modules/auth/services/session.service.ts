@@ -106,7 +106,7 @@ export class SessionService {
   /**
    * Revokes the token family of each presented token. Invalid or unsigned
    * tokens are ignored (logout stays idempotent); an expired one still names
-   * its family. The refresh cookie is only sent to `/auth/refresh`, so the
+   * its family. The refresh cookie is only sent to `/api/auth/refresh`, so the
    * access token is what normally identifies the family here.
    */
   async logout(

@@ -28,7 +28,7 @@ import {
 
 import { AppModule } from '../src/core/app/app.module';
 import { ConfigService } from '../src/core/config/config.service';
-import { setupHttp } from '../src/core/http/http-setup';
+import { applyGlobalPrefix, setupHttp } from '../src/core/http/http-setup';
 import { AuthModule } from '../src/modules/auth/auth.module';
 import { invalidRequest } from '../src/modules/auth/errors/auth.errors';
 import { ProblemDetailsExceptionFilter } from '../src/modules/auth/errors/problem-details-exception.filter';
@@ -213,7 +213,7 @@ describe('File transformations foundation (e2e)', () => {
     headers['content-type'] = contentType;
     return app.inject({
       method: 'POST',
-      url: `/e2e-transform${options.query ?? ''}`,
+      url: `/api/e2e-transform${options.query ?? ''}`,
       headers,
       payload,
     });
@@ -256,6 +256,7 @@ describe('File transformations foundation (e2e)', () => {
     app = moduleRef.createNestApplication<NestFastifyApplication>(
       new FastifyAdapter({ routerOptions: { maxParamLength: 256 } }),
     ) as TestApp;
+    applyGlobalPrefix(app);
     app.useGlobalPipes(new ValidationPipe({ whitelist: true }));
     app.useGlobalFilters(new ProblemDetailsExceptionFilter());
     await setupHttp(app);

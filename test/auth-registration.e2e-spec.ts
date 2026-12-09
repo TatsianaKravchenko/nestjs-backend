@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access */
 import { ValidationPipe } from '@nestjs/common';
+import { applyGlobalPrefix } from '@/core/http/http-setup';
 import {
   FastifyAdapter,
   NestFastifyApplication,
@@ -62,6 +63,7 @@ async function createApp(env: Record<string, string>, failMail = false) {
   const app = moduleRef.createNestApplication<NestFastifyApplication>(
     new FastifyAdapter(),
   ) as TestApp;
+  applyGlobalPrefix(app);
   app.useGlobalPipes(new ValidationPipe({ whitelist: true }));
   await app.init();
   await app.getHttpAdapter().getInstance().ready();
@@ -96,7 +98,7 @@ describe('Auth registration (e2e)', () => {
 
     it('registers an active user (201) and normalizes the email', async () => {
       const email = uniqueEmail();
-      const res = await post(ctx.app, '/auth/register', {
+      const res = await post(ctx.app, '/api/auth/register', {
         email: `  ${email.toUpperCase()} `,
         password: PASSWORD,
       });
@@ -119,9 +121,9 @@ describe('Auth registration (e2e)', () => {
 
     it('rejects a duplicate email in any casing (409)', async () => {
       const email = uniqueEmail();
-      await post(ctx.app, '/auth/register', { email, password: PASSWORD });
+      await post(ctx.app, '/api/auth/register', { email, password: PASSWORD });
 
-      const res = await post(ctx.app, '/auth/register', {
+      const res = await post(ctx.app, '/api/auth/register', {
         email: email.toUpperCase(),
         password: PASSWORD,
       });
@@ -130,9 +132,9 @@ describe('Auth registration (e2e)', () => {
 
     it('treats plus-addressing as a different email', async () => {
       const email = uniqueEmail();
-      await post(ctx.app, '/auth/register', { email, password: PASSWORD });
+      await post(ctx.app, '/api/auth/register', { email, password: PASSWORD });
 
-      const res = await post(ctx.app, '/auth/register', {
+      const res = await post(ctx.app, '/api/auth/register', {
         email: email.replace('@', '+tag@'),
         password: PASSWORD,
       });
@@ -142,8 +144,8 @@ describe('Auth registration (e2e)', () => {
     it('lets exactly one of two concurrent identical registrations win', async () => {
       const email = uniqueEmail();
       const results = await Promise.all([
-        post(ctx.app, '/auth/register', { email, password: PASSWORD }),
-        post(ctx.app, '/auth/register', { email, password: PASSWORD }),
+        post(ctx.app, '/api/auth/register', { email, password: PASSWORD }),
+        post(ctx.app, '/api/auth/register', { email, password: PASSWORD }),
       ]);
 
       expect(results.map((r) => r.statusCode).sort()).toEqual([201, 409]);
@@ -156,7 +158,7 @@ describe('Auth registration (e2e)', () => {
       ['no letter', { email: uniqueEmail(), password: '1234567890' }],
       ['too long', { email: uniqueEmail(), password: `a1${'x'.repeat(500)}` }],
     ])('rejects %s (400)', async (_name, payload) => {
-      const res = await post(ctx.app, '/auth/register', payload);
+      const res = await post(ctx.app, '/api/auth/register', payload);
       expect(res.statusCode).toBe(400);
     });
   });
@@ -175,7 +177,7 @@ describe('Auth registration (e2e)', () => {
 
     const registerPending = async () => {
       const email = uniqueEmail();
-      const res = await post(ctx.app, '/auth/register', {
+      const res = await post(ctx.app, '/api/auth/register', {
         email,
         password: PASSWORD,
       });
@@ -198,7 +200,7 @@ describe('Auth registration (e2e)', () => {
       });
       expect(res.body).not.toContain(lastCode(email));
 
-      const confirm = await post(ctx.app, '/auth/register/confirm', {
+      const confirm = await post(ctx.app, '/api/auth/register/confirm', {
         attemptId: body.attemptId,
         code: lastCode(email),
       });
@@ -209,7 +211,7 @@ describe('Auth registration (e2e)', () => {
         status: 'active',
       });
 
-      const again = await post(ctx.app, '/auth/register/confirm', {
+      const again = await post(ctx.app, '/api/auth/register/confirm', {
         attemptId: body.attemptId,
         code: lastCode(email),
       });
@@ -218,7 +220,7 @@ describe('Auth registration (e2e)', () => {
 
     it('rejects a duplicate while still pending (409)', async () => {
       const { email } = await registerPending();
-      const res = await post(ctx.app, '/auth/register', {
+      const res = await post(ctx.app, '/api/auth/register', {
         email,
         password: PASSWORD,
       });
@@ -228,11 +230,11 @@ describe('Auth registration (e2e)', () => {
     it('rejects wrong and unknown attempts with the same 400', async () => {
       const { email, body } = await registerPending();
 
-      const wrongRes = await post(ctx.app, '/auth/register/confirm', {
+      const wrongRes = await post(ctx.app, '/api/auth/register/confirm', {
         attemptId: body.attemptId,
         code: wrong(lastCode(email)),
       });
-      const unknown = await post(ctx.app, '/auth/register/confirm', {
+      const unknown = await post(ctx.app, '/api/auth/register/confirm', {
         attemptId: '0b8b6f4e-6a53-4b0c-9a51-0d3d7a4c9f10',
         code: '123456',
       });
@@ -245,13 +247,13 @@ describe('Auth registration (e2e)', () => {
     it('allows a correct 5th attempt after four wrong codes', async () => {
       const { email, body } = await registerPending();
       for (let i = 0; i < 4; i++) {
-        await post(ctx.app, '/auth/register/confirm', {
+        await post(ctx.app, '/api/auth/register/confirm', {
           attemptId: body.attemptId,
           code: wrong(lastCode(email)),
         });
       }
 
-      const res = await post(ctx.app, '/auth/register/confirm', {
+      const res = await post(ctx.app, '/api/auth/register/confirm', {
         attemptId: body.attemptId,
         code: lastCode(email),
       });
@@ -262,7 +264,7 @@ describe('Auth registration (e2e)', () => {
       const { email, body } = await registerPending();
       const statuses: number[] = [];
       for (let i = 0; i < 5; i++) {
-        const res = await post(ctx.app, '/auth/register/confirm', {
+        const res = await post(ctx.app, '/api/auth/register/confirm', {
           attemptId: body.attemptId,
           code: wrong(lastCode(email)),
         });
@@ -270,7 +272,7 @@ describe('Auth registration (e2e)', () => {
       }
       expect(statuses).toEqual([400, 400, 400, 400, 429]);
 
-      const res = await post(ctx.app, '/auth/register/confirm', {
+      const res = await post(ctx.app, '/api/auth/register/confirm', {
         attemptId: body.attemptId,
         code: lastCode(email),
       });
@@ -285,7 +287,7 @@ describe('Auth registration (e2e)', () => {
         [body.attemptId],
       );
 
-      const res = await post(ctx.app, '/auth/register/confirm', {
+      const res = await post(ctx.app, '/api/auth/register/confirm', {
         attemptId: body.attemptId,
         code: wrong(lastCode(email)),
       });
@@ -313,14 +315,16 @@ describe('Auth registration (e2e)', () => {
       const { email, body } = await registerPending();
       const first = lastCode(email);
 
-      const tooSoon = await post(ctx.app, '/auth/register/resend', { email });
+      const tooSoon = await post(ctx.app, '/api/auth/register/resend', {
+        email,
+      });
       expect(tooSoon.statusCode).toBe(429);
 
       await ctx.app.db.query(
         `UPDATE registration_attempts SET last_sent_at = now() - interval '61 seconds' WHERE id = $1`,
         [body.attemptId],
       );
-      const ok = await post(ctx.app, '/auth/register/resend', { email });
+      const ok = await post(ctx.app, '/api/auth/register/resend', { email });
       expect(ok.statusCode).toBe(202);
       expect(ok.json()).toMatchObject({
         attemptId: body.attemptId,
@@ -329,7 +333,7 @@ describe('Auth registration (e2e)', () => {
       });
 
       const fresh = lastCode(email);
-      const confirm = await post(ctx.app, '/auth/register/confirm', {
+      const confirm = await post(ctx.app, '/api/auth/register/confirm', {
         attemptId: body.attemptId,
         code: fresh,
       });
@@ -340,7 +344,7 @@ describe('Auth registration (e2e)', () => {
     it('does not reopen an exhausted attempt through resend', async () => {
       const { email, body } = await registerPending();
       for (let i = 0; i < 5; i++) {
-        await post(ctx.app, '/auth/register/confirm', {
+        await post(ctx.app, '/api/auth/register/confirm', {
           attemptId: body.attemptId,
           code: wrong(lastCode(email)),
         });
@@ -351,8 +355,10 @@ describe('Auth registration (e2e)', () => {
       );
       const sentBefore = ctx.sent.filter((m) => m.email === email).length;
 
-      const resend = await post(ctx.app, '/auth/register/resend', { email });
-      const verify = await post(ctx.app, '/auth/register/confirm', {
+      const resend = await post(ctx.app, '/api/auth/register/resend', {
+        email,
+      });
+      const verify = await post(ctx.app, '/api/auth/register/confirm', {
         attemptId: body.attemptId,
         code: lastCode(email),
       });
@@ -370,7 +376,7 @@ describe('Auth registration (e2e)', () => {
       expect(row.consumed_at).not.toBeNull();
 
       // The pending email stays reserved: registering again cannot mint a fresh budget.
-      const again = await post(ctx.app, '/auth/register', {
+      const again = await post(ctx.app, '/api/auth/register', {
         email,
         password: PASSWORD,
       });
@@ -380,7 +386,7 @@ describe('Auth registration (e2e)', () => {
     it('carries failed attempts over a resend of an open attempt', async () => {
       const { email, body } = await registerPending();
       for (let i = 0; i < 3; i++) {
-        await post(ctx.app, '/auth/register/confirm', {
+        await post(ctx.app, '/api/auth/register/confirm', {
           attemptId: body.attemptId,
           code: wrong(lastCode(email)),
         });
@@ -389,7 +395,9 @@ describe('Auth registration (e2e)', () => {
         `UPDATE registration_attempts SET last_sent_at = now() - interval '61 seconds' WHERE id = $1`,
         [body.attemptId],
       );
-      const resend = await post(ctx.app, '/auth/register/resend', { email });
+      const resend = await post(ctx.app, '/api/auth/register/resend', {
+        email,
+      });
       expect(resend.statusCode).toBe(202);
 
       const [row] = await ctx.app.db.query(
@@ -400,7 +408,7 @@ describe('Auth registration (e2e)', () => {
 
       const statuses: number[] = [];
       for (let i = 0; i < 2; i++) {
-        const res = await post(ctx.app, '/auth/register/confirm', {
+        const res = await post(ctx.app, '/api/auth/register/confirm', {
           attemptId: body.attemptId,
           code: wrong(lastCode(email)),
         });
@@ -410,7 +418,7 @@ describe('Auth registration (e2e)', () => {
     });
 
     it('rejects resend for unknown emails (400)', async () => {
-      const res = await post(ctx.app, '/auth/register/resend', {
+      const res = await post(ctx.app, '/api/auth/register/resend', {
         email: uniqueEmail(),
       });
       expect(res.statusCode).toBe(400);
@@ -431,7 +439,7 @@ describe('Auth registration (e2e)', () => {
 
     it('activates only by POST with the token, once', async () => {
       const email = uniqueEmail();
-      const reg = await post(ctx.app, '/auth/register', {
+      const reg = await post(ctx.app, '/api/auth/register', {
         email,
         password: PASSWORD,
       });
@@ -443,15 +451,17 @@ describe('Auth registration (e2e)', () => {
 
       const get = await ctx.app.inject({
         method: 'GET',
-        url: `/auth/register/confirm?token=${token}`,
+        url: `/api/auth/register/confirm?token=${token}`,
       });
       expect(get.statusCode).toBe(404);
 
-      const ok = await post(ctx.app, '/auth/register/confirm', { token });
+      const ok = await post(ctx.app, '/api/auth/register/confirm', { token });
       expect(ok.statusCode).toBe(200);
       expect(ok.json()).toMatchObject({ email, status: 'active' });
 
-      const reuse = await post(ctx.app, '/auth/register/confirm', { token });
+      const reuse = await post(ctx.app, '/api/auth/register/confirm', {
+        token,
+      });
       expect(reuse.statusCode).toBe(400);
     });
   });
@@ -468,11 +478,11 @@ describe('Auth registration (e2e)', () => {
       );
       const email = uniqueEmail();
 
-      const first = await post(ctx.app, '/auth/register', {
+      const first = await post(ctx.app, '/api/auth/register', {
         email,
         password: PASSWORD,
       });
-      const second = await post(ctx.app, '/auth/register', {
+      const second = await post(ctx.app, '/api/auth/register', {
         email,
         password: PASSWORD,
       });
@@ -498,7 +508,7 @@ describe('Auth registration (e2e)', () => {
 
       const statuses: number[] = [];
       for (let i = 0; i < 3; i++) {
-        const res = await post(ctx.app, '/auth/register', {
+        const res = await post(ctx.app, '/api/auth/register', {
           email: uniqueEmail(),
           password: PASSWORD,
         });

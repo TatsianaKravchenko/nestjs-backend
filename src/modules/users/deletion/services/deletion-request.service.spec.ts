@@ -206,7 +206,7 @@ describe('DeletionRequestService', () => {
 
       expect(result).toEqual({
         jobId: NEW_JOB_ID,
-        statusUrl: `/users/${USER_ID}/deletion-status`,
+        statusUrl: `/api/users/${USER_ID}/deletion-status`,
         status: DeletionJobStatus.QUEUED,
       });
       expect(lockPolicyVersion).toHaveBeenCalledTimes(1);
@@ -473,7 +473,7 @@ describe('DeletionRequestService', () => {
         const result = await service.deleteByAdmin(USER_ID);
 
         expect(result).toMatchObject({
-          statusUrl: `/users/${USER_ID}/deletion-status`,
+          statusUrl: `/api/users/${USER_ID}/deletion-status`,
           status: DeletionJobStatus.QUEUED,
         });
         expect(result.jobId).toMatch(/^[0-9a-f]{32}$/);

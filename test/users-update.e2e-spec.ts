@@ -17,7 +17,7 @@ import {
 
 import { AppModule } from '../src/core/app/app.module';
 import { ConfigService } from '../src/core/config/config.service';
-import { setupHttp } from '../src/core/http/http-setup';
+import { applyGlobalPrefix, setupHttp } from '../src/core/http/http-setup';
 import { ProblemDetailsExceptionFilter } from '../src/modules/auth/errors/problem-details-exception.filter';
 import { MailService } from '../src/modules/auth/services/mail.service';
 import { TokenService } from '../src/modules/auth/services/token.service';
@@ -66,6 +66,7 @@ async function createApp(storageDir: string): Promise<TestApp> {
   const app = moduleRef.createNestApplication<NestFastifyApplication>(
     new FastifyAdapter({ routerOptions: { maxParamLength: 256 } }),
   ) as TestApp;
+  applyGlobalPrefix(app);
   app.useGlobalPipes(new ValidationPipe({ whitelist: true }));
   app.useGlobalFilters(new ProblemDetailsExceptionFilter());
   await setupHttp(app);
@@ -200,7 +201,7 @@ describe('User profile update (e2e)', () => {
     parts: Parameters<typeof multipartBody>[0],
   ) => {
     const { payload, contentType } = multipartBody(parts);
-    return send('PUT', `/users/${userId}/photo`, as, undefined, {
+    return send('PUT', `/api/users/${userId}/photo`, as, undefined, {
       raw: payload,
       contentType,
     });
@@ -289,7 +290,7 @@ describe('User profile update (e2e)', () => {
   describe('PATCH /users/:id', () => {
     it('lets a user change the own displayName (trim + NFC) and returns the safe profile', async () => {
       const id = await createUser('self');
-      const res = await send('PATCH', `/users/${id}`, id, {
+      const res = await send('PATCH', `/api/users/${id}`, id, {
         displayName: '  Café  ',
       });
 
@@ -313,7 +314,7 @@ describe('User profile update (e2e)', () => {
     it('clears with null and keeps updatedAt when nothing changes', async () => {
       const id = await createUser('noop', { displayName: 'Same' });
       const before = await row(id);
-      const same = await send('PATCH', `/users/${id}`, id, {
+      const same = await send('PATCH', `/api/users/${id}`, id, {
         displayName: 'Same',
       });
       expect(same.statusCode).toBe(200);
@@ -321,7 +322,7 @@ describe('User profile update (e2e)', () => {
         before.updated_at.getTime(),
       );
 
-      const cleared = await send('PATCH', `/users/${id}`, id, {
+      const cleared = await send('PATCH', `/api/users/${id}`, id, {
         displayName: null,
       });
       expect(cleared.statusCode).toBe(200);
@@ -343,18 +344,18 @@ describe('User profile update (e2e)', () => {
       ['displayName number', { displayName: 5 }],
     ])('rejects %s with 400', async (_label, body) => {
       const id = await createUser('invalid', { roles: [managerRole] });
-      const res = await send('PATCH', `/users/${id}`, id, body);
+      const res = await send('PATCH', `/api/users/${id}`, id, body);
       expect(res.statusCode).toBe(400);
     });
 
     it('rejects a repeated JSON key and an array body with 400', async () => {
       const id = await createUser('dup');
-      const dup = await send('PATCH', `/users/${id}`, id, undefined, {
+      const dup = await send('PATCH', `/api/users/${id}`, id, undefined, {
         raw: '{"displayName":"a","displayName":"b"}',
         contentType: 'application/json',
       });
       expect(dup.statusCode).toBe(400);
-      const arr = await send('PATCH', `/users/${id}`, id, undefined, {
+      const arr = await send('PATCH', `/api/users/${id}`, id, undefined, {
         raw: '[]',
         contentType: 'application/json',
       });
@@ -365,12 +366,15 @@ describe('User profile update (e2e)', () => {
     it('answers 400 for a malformed userId and 401 without a session', async () => {
       const id = await createUser('auth');
       expect(
-        (await send('PATCH', '/users/bad.id', id, { displayName: 'a' }))
+        (await send('PATCH', '/api/users/bad.id', id, { displayName: 'a' }))
           .statusCode,
       ).toBe(400);
       expect(
-        (await send('PATCH', `/users/${id}`, undefined, { displayName: 'a' }))
-          .statusCode,
+        (
+          await send('PATCH', `/api/users/${id}`, undefined, {
+            displayName: 'a',
+          })
+        ).statusCode,
       ).toBe(401);
     });
 
@@ -378,12 +382,15 @@ describe('User profile update (e2e)', () => {
       const a = await createUser('a');
       const b = await createUser('b');
       expect(
-        (await send('PATCH', `/users/${b}`, a, { displayName: 'x' }))
+        (await send('PATCH', `/api/users/${b}`, a, { displayName: 'x' }))
           .statusCode,
       ).toBe(403);
       expect(
-        (await send('PATCH', `/users/${MISSING_UUID}`, a, { displayName: 'x' }))
-          .statusCode,
+        (
+          await send('PATCH', `/api/users/${MISSING_UUID}`, a, {
+            displayName: 'x',
+          })
+        ).statusCode,
       ).toBe(403);
       expect((await row(b)).display_name).toBeNull();
     });
@@ -392,7 +399,7 @@ describe('User profile update (e2e)', () => {
       const admin = await createUser('admin', { roles: [adminRole] });
       expect(
         (
-          await send('PATCH', `/users/${MISSING_UUID}`, admin, {
+          await send('PATCH', `/api/users/${MISSING_UUID}`, admin, {
             displayName: 'x',
           })
         ).statusCode,
@@ -403,12 +410,12 @@ describe('User profile update (e2e)', () => {
       const user = await createUser('plain');
       for (const body of [{ email: 'x@example.test' }, { status: 'blocked' }]) {
         expect(
-          (await send('PATCH', `/users/${user}`, user, body)).statusCode,
+          (await send('PATCH', `/api/users/${user}`, user, body)).statusCode,
         ).toBe(403);
       }
       const admin = await createUser('selfadmin', { roles: [adminRole] });
       const email = `new-${unique('selfadmin')}@Example.test`;
-      const res = await send('PATCH', `/users/${admin}`, admin, { email });
+      const res = await send('PATCH', `/api/users/${admin}`, admin, { email });
       expect(res.statusCode).toBe(200);
       expect(res.json().email).toBe(email.toLowerCase());
     });
@@ -416,12 +423,12 @@ describe('User profile update (e2e)', () => {
     it('lets an admin change displayName and email of another user, cancelling the email challenge', async () => {
       const admin = await createUser('admin2', { roles: [adminRole] });
       const user = await createUser('victim');
-      await send('POST', `/users/${user}/email-change`, user, {
+      await send('POST', `/api/users/${user}/email-change`, user, {
         newEmail: `new-${unique('pending')}@example.test`,
       });
       const newEmail = `new-${unique('direct')}@example.test`;
 
-      const res = await send('PATCH', `/users/${user}`, admin, {
+      const res = await send('PATCH', `/api/users/${user}`, admin, {
         displayName: 'By Admin',
         email: `  ${newEmail.toUpperCase()} `,
       });
@@ -444,11 +451,11 @@ describe('User profile update (e2e)', () => {
       const admin = await createUser('admin3', { roles: [adminRole] });
       const other = await createUser('other');
       const user = await createUser('target');
-      const taken = await send('PATCH', `/users/${user}`, admin, {
+      const taken = await send('PATCH', `/api/users/${user}`, admin, {
         email: await emailOf(other),
       });
       expect(taken.statusCode).toBe(409);
-      const same = await send('PATCH', `/users/${user}`, admin, {
+      const same = await send('PATCH', `/api/users/${user}`, admin, {
         email: (await emailOf(user)).toUpperCase(),
       });
       expect(same.statusCode).toBe(200);
@@ -457,7 +464,7 @@ describe('User profile update (e2e)', () => {
     it('blocks and unblocks; a blocked user loses the session and open challenges', async () => {
       const admin = await createUser('admin4', { roles: [adminRole] });
       const user = await createUser('tobeblocked');
-      await send('POST', `/users/${user}/email-change`, user, {
+      await send('POST', `/api/users/${user}/email-change`, user, {
         newEmail: `new-${unique('b')}@example.test`,
       });
       await app.db.query(
@@ -466,13 +473,13 @@ describe('User profile update (e2e)', () => {
         [user],
       );
 
-      const blocked = await send('PATCH', `/users/${user}`, admin, {
+      const blocked = await send('PATCH', `/api/users/${user}`, admin, {
         status: 'blocked',
       });
       expect(blocked.statusCode).toBe(200);
       expect(blocked.json().status).toBe('blocked');
       expect(
-        (await send('PATCH', `/users/${user}`, user, { displayName: 'x' }))
+        (await send('PATCH', `/api/users/${user}`, user, { displayName: 'x' }))
           .statusCode,
       ).toBe(401);
       const reasons = await app.db.query(
@@ -485,7 +492,7 @@ describe('User profile update (e2e)', () => {
         'user_inactive',
       ]);
 
-      const active = await send('PATCH', `/users/${user}`, admin, {
+      const active = await send('PATCH', `/api/users/${user}`, admin, {
         status: 'active',
       });
       expect(active.json().status).toBe('active');
@@ -496,8 +503,11 @@ describe('User profile update (e2e)', () => {
       for (const status of ['pending', 'deleting', 'deleted']) {
         const user = await createUser(status, { status });
         expect(
-          (await send('PATCH', `/users/${user}`, admin, { displayName: 'x' }))
-            .statusCode,
+          (
+            await send('PATCH', `/api/users/${user}`, admin, {
+              displayName: 'x',
+            })
+          ).statusCode,
         ).toBe(409);
       }
     });
@@ -524,12 +534,12 @@ describe('User profile update (e2e)', () => {
       }
       try {
         // actor blocks holder: actor remains -> ok
-        const first = await send('PATCH', `/users/${holder}`, actor, {
+        const first = await send('PATCH', `/api/users/${holder}`, actor, {
           status: 'blocked',
         });
         expect(first.statusCode).toBe(200);
         // actor blocks itself: it is the last one -> 409, nothing changes
-        const last = await send('PATCH', `/users/${actor}`, actor, {
+        const last = await send('PATCH', `/api/users/${actor}`, actor, {
           status: 'blocked',
         });
         expect(last.statusCode).toBe(409);
@@ -565,8 +575,8 @@ describe('User profile update (e2e)', () => {
       }
       try {
         const [r1, r2] = await Promise.all([
-          send('PATCH', `/users/${b}`, a, { status: 'blocked' }),
-          send('PATCH', `/users/${a}`, b, { status: 'blocked' }),
+          send('PATCH', `/api/users/${b}`, a, { status: 'blocked' }),
+          send('PATCH', `/api/users/${a}`, b, { status: 'blocked' }),
         ]);
         const codes = [r1.statusCode, r2.statusCode].sort();
         // One block wins; the loser is either 409 (invariant) or 401 (it was blocked first).
@@ -594,8 +604,11 @@ describe('User profile update (e2e)', () => {
         const codes: number[] = [];
         for (let i = 0; i < 3; i++) {
           codes.push(
-            (await send('PATCH', `/users/${id}`, id, { displayName: `n${i}` }))
-              .statusCode,
+            (
+              await send('PATCH', `/api/users/${id}`, id, {
+                displayName: `n${i}`,
+              })
+            ).statusCode,
           );
         }
         expect(codes).toEqual([200, 200, 429]);
@@ -619,7 +632,7 @@ describe('User profile update (e2e)', () => {
 
   describe('email change', () => {
     const start = (id: string, as: string, newEmail: string) =>
-      send('POST', `/users/${id}/email-change`, as, { newEmail });
+      send('POST', `/api/users/${id}/email-change`, as, { newEmail });
 
     it('starts, sends an OTP to the new address only and exposes no secret', async () => {
       const id = await createUser('ec1');
@@ -683,7 +696,7 @@ describe('User profile update (e2e)', () => {
       const challengeId = first.json().challengeId;
       const tooSoon = await send(
         'POST',
-        `/users/${id}/email-change/resend`,
+        `/api/users/${id}/email-change/resend`,
         id,
         {
           challengeId,
@@ -698,7 +711,7 @@ describe('User profile update (e2e)', () => {
       );
       const resent = await send(
         'POST',
-        `/users/${id}/email-change/resend`,
+        `/api/users/${id}/email-change/resend`,
         id,
         {
           challengeId,
@@ -710,7 +723,7 @@ describe('User profile update (e2e)', () => {
       if (newCode !== oldCode) {
         const stale = await send(
           'POST',
-          `/users/${id}/email-change/confirm`,
+          `/api/users/${id}/email-change/confirm`,
           id,
           { challengeId, code: oldCode },
         );
@@ -741,17 +754,22 @@ describe('User profile update (e2e)', () => {
       const id = await createUser('ec5');
       const newEmail = `new-${unique('ec5')}@example.test`;
       const started = await start(id, id, newEmail);
-      const res = await send('POST', `/users/${id}/email-change/confirm`, id, {
-        challengeId: started.json().challengeId,
-        code: lastOtp(),
-      });
+      const res = await send(
+        'POST',
+        `/api/users/${id}/email-change/confirm`,
+        id,
+        {
+          challengeId: started.json().challengeId,
+          code: lastOtp(),
+        },
+      );
 
       expect(res.statusCode).toBe(200);
       expect(res.json().email).toBe(newEmail);
       expect(await emailOf(id)).toBe(newEmail);
       const reused = await send(
         'POST',
-        `/users/${id}/email-change/confirm`,
+        `/api/users/${id}/email-change/confirm`,
         id,
         {
           challengeId: started.json().challengeId,
@@ -770,15 +788,21 @@ describe('User profile update (e2e)', () => {
         (
           await send(
             'POST',
-            `/users/${id}/email-change/confirm`,
+            `/api/users/${id}/email-change/confirm`,
             undefined,
             body,
           )
         ).statusCode,
       ).toBe(401);
       expect(
-        (await send('POST', `/users/${id}/email-change/confirm`, other, body))
-          .statusCode,
+        (
+          await send(
+            'POST',
+            `/api/users/${id}/email-change/confirm`,
+            other,
+            body,
+          )
+        ).statusCode,
       ).toBe(403);
     });
 
@@ -792,7 +816,7 @@ describe('User profile update (e2e)', () => {
       for (let i = 0; i < 5; i++) {
         codes.push(
           (
-            await send('POST', `/users/${id}/email-change/confirm`, id, {
+            await send('POST', `/api/users/${id}/email-change/confirm`, id, {
               challengeId,
               code: wrong,
             })
@@ -810,7 +834,7 @@ describe('User profile update (e2e)', () => {
       for (const code of [wrong, good]) {
         const res = await send(
           'POST',
-          `/users/${id}/email-change/confirm`,
+          `/api/users/${id}/email-change/confirm`,
           id,
           {
             challengeId,
@@ -821,7 +845,7 @@ describe('User profile update (e2e)', () => {
       }
       const resend = await send(
         'POST',
-        `/users/${id}/email-change/resend`,
+        `/api/users/${id}/email-change/resend`,
         id,
         {
           challengeId,
@@ -838,10 +862,15 @@ describe('User profile update (e2e)', () => {
         `UPDATE email_change_challenges SET last_sent_at = now() - interval '11 minutes' WHERE id = $1`,
         [challengeId],
       );
-      const res = await send('POST', `/users/${id}/email-change/confirm`, id, {
-        challengeId,
-        code: lastOtp(),
-      });
+      const res = await send(
+        'POST',
+        `/api/users/${id}/email-change/confirm`,
+        id,
+        {
+          challengeId,
+          code: lastOtp(),
+        },
+      );
       expect(res.statusCode).toBe(400);
       expect(
         (
@@ -867,8 +896,14 @@ describe('User profile update (e2e)', () => {
         {},
       ]) {
         expect(
-          (await send('POST', `/users/${id}/email-change/confirm`, id, body))
-            .statusCode,
+          (
+            await send(
+              'POST',
+              `/api/users/${id}/email-change/confirm`,
+              id,
+              body,
+            )
+          ).statusCode,
         ).toBe(400);
       }
     });
@@ -880,10 +915,15 @@ describe('User profile update (e2e)', () => {
       const code = lastOtp();
       await createUserWithEmail(newEmail);
 
-      const res = await send('POST', `/users/${id}/email-change/confirm`, id, {
-        challengeId: started.json().challengeId,
-        code,
-      });
+      const res = await send(
+        'POST',
+        `/api/users/${id}/email-change/confirm`,
+        id,
+        {
+          challengeId: started.json().challengeId,
+          code,
+        },
+      );
       expect(res.statusCode).toBe(409);
       expect(
         (
@@ -895,7 +935,7 @@ describe('User profile update (e2e)', () => {
       ).toBe('email_conflict');
       const retry = await send(
         'POST',
-        `/users/${id}/email-change/confirm`,
+        `/api/users/${id}/email-change/confirm`,
         id,
         {
           challengeId: started.json().challengeId,
@@ -922,11 +962,11 @@ describe('User profile update (e2e)', () => {
       const codeB = lastOtp();
 
       const [ra, rb] = await Promise.all([
-        send('POST', `/users/${a}/email-change/confirm`, a, {
+        send('POST', `/api/users/${a}/email-change/confirm`, a, {
           challengeId: sa.json().challengeId,
           code: codeA,
         }),
-        send('POST', `/users/${b}/email-change/confirm`, b, {
+        send('POST', `/api/users/${b}/email-change/confirm`, b, {
           challengeId: sb.json().challengeId,
           code: codeB,
         }),
@@ -972,7 +1012,7 @@ describe('User profile update (e2e)', () => {
       );
       const resent = await send(
         'POST',
-        `/users/${id}/email-change/resend`,
+        `/api/users/${id}/email-change/resend`,
         id,
         {
           challengeId: res.json().challengeId,
@@ -986,20 +1026,20 @@ describe('User profile update (e2e)', () => {
       const id = await createUser('ec12');
       const started = await start(id, id, `new-${unique('ec12')}@example.test`);
       const code = lastOtp();
-      await send('PATCH', `/users/${id}`, admin, {
+      await send('PATCH', `/api/users/${id}`, admin, {
         email: `new-${unique('ec12x')}@example.test`,
       });
       const challengeId = started.json().challengeId;
       expect(
         (
-          await send('POST', `/users/${id}/email-change/resend`, id, {
+          await send('POST', `/api/users/${id}/email-change/resend`, id, {
             challengeId,
           })
         ).statusCode,
       ).toBe(409);
       expect(
         (
-          await send('POST', `/users/${id}/email-change/confirm`, id, {
+          await send('POST', `/api/users/${id}/email-change/confirm`, id, {
             challengeId,
             code,
           })
@@ -1022,7 +1062,7 @@ describe('User profile update (e2e)', () => {
 
         const bad = await send(
           'POST',
-          `/users/${id}/email-change/confirm`,
+          `/api/users/${id}/email-change/confirm`,
           id,
           {
             token: `${started.json().challengeId}.${'A'.repeat(43)}`,
@@ -1038,9 +1078,14 @@ describe('User profile update (e2e)', () => {
           )[0].attempts,
         ).toBe(0);
 
-        const ok = await send('POST', `/users/${id}/email-change/confirm`, id, {
-          token,
-        });
+        const ok = await send(
+          'POST',
+          `/api/users/${id}/email-change/confirm`,
+          id,
+          {
+            token,
+          },
+        );
         expect(ok.statusCode).toBe(200);
         expect(ok.json().email).toBe(newEmail);
         // a link challenge refuses an OTP body
@@ -1063,7 +1108,7 @@ describe('User profile update (e2e)', () => {
       ]);
       const res = await app.inject({
         method: 'POST',
-        url: `/users/${id}/email-change/confirm`,
+        url: `/api/users/${id}/email-change/confirm`,
         headers: { cookie: `access_token=${access}` },
         payload: { challengeId: started.json().challengeId, code },
       });
@@ -1088,7 +1133,7 @@ describe('User profile update (e2e)', () => {
       expect(meta).toMatchObject({ format: 'webp', width: 1024, height: 512 });
       expect(meta.exif).toBeUndefined();
       expect(stored.length).toBeLessThanOrEqual(2 * 1024 * 1024);
-      const get = await send('GET', `/users/${id}/photo`, id);
+      const get = await send('GET', `/api/users/${id}/photo`, id);
       expect(get.statusCode).toBe(200);
       expect(get.headers['content-type']).toBe('image/webp');
     });
@@ -1152,9 +1197,9 @@ describe('User profile update (e2e)', () => {
       const key: string = (await row(id)).photo_key;
       const before = await row(id);
 
-      expect((await send('DELETE', `/users/${id}/photo`, id)).statusCode).toBe(
-        204,
-      );
+      expect(
+        (await send('DELETE', `/api/users/${id}/photo`, id)).statusCode,
+      ).toBe(204);
       const after = await row(id);
       expect(after.photo_key).toBeNull();
       expect(after.updated_at.getTime()).toBeGreaterThan(
@@ -1166,10 +1211,10 @@ describe('User profile update (e2e)', () => {
       );
       expect(jobs).toEqual([{ reason: 'photo_cleared' }]);
 
-      const again = await send('DELETE', `/users/${id}/photo`, id);
+      const again = await send('DELETE', `/api/users/${id}/photo`, id);
       expect(again.statusCode).toBe(204);
       expect((await row(id)).updated_at).toEqual(after.updated_at);
-      expect((await send('GET', `/users/${id}/photo`, id)).statusCode).toBe(
+      expect((await send('GET', `/api/users/${id}/photo`, id)).statusCode).toBe(
         404,
       );
     });
@@ -1223,7 +1268,8 @@ describe('User profile update (e2e)', () => {
           .statusCode,
       ).toBe(400);
       expect(
-        (await send('PUT', `/users/${id}/photo`, id, { file: 'x' })).statusCode,
+        (await send('PUT', `/api/users/${id}/photo`, id, { file: 'x' }))
+          .statusCode,
       ).toBe(415);
       expect((await row(id)).photo_key).toBeNull();
     });
@@ -1236,7 +1282,8 @@ describe('User profile update (e2e)', () => {
         403,
       );
       expect(
-        (await send('DELETE', `/users/${MISSING_UUID}/photo`, user)).statusCode,
+        (await send('DELETE', `/api/users/${MISSING_UUID}/photo`, user))
+          .statusCode,
       ).toBe(403);
       const admin = await createUser('ph-admin', { roles: [adminRole] });
       expect(
@@ -1271,7 +1318,7 @@ describe('User profile update (e2e)', () => {
           409,
         );
         expect(
-          (await send('DELETE', `/users/${user}/photo`, admin)).statusCode,
+          (await send('DELETE', `/api/users/${user}/photo`, admin)).statusCode,
         ).toBe(409);
       }
     });
@@ -1305,10 +1352,10 @@ describe('User profile update (e2e)', () => {
       env.PROFILE_MUTATION_LIMIT = '1';
       try {
         expect(
-          (await send('DELETE', `/users/${id}/photo`, id)).statusCode,
+          (await send('DELETE', `/api/users/${id}/photo`, id)).statusCode,
         ).toBe(204);
         expect(
-          (await send('DELETE', `/users/${id}/photo`, id)).statusCode,
+          (await send('DELETE', `/api/users/${id}/photo`, id)).statusCode,
         ).toBe(429);
       } finally {
         env.PROFILE_MUTATION_LIMIT = '1000';

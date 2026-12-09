@@ -18,7 +18,7 @@ import {
 
 import { AppModule } from '../src/core/app/app.module';
 import { ConfigService } from '../src/core/config/config.service';
-import { setupHttp } from '../src/core/http/http-setup';
+import { applyGlobalPrefix, setupHttp } from '../src/core/http/http-setup';
 import { ProblemDetailsExceptionFilter } from '../src/modules/auth/errors/problem-details-exception.filter';
 import { MailService } from '../src/modules/auth/services/mail.service';
 import { TokenService } from '../src/modules/auth/services/token.service';
@@ -126,7 +126,7 @@ describe('Saved transformation results (e2e)', () => {
   async function convert(
     as: string,
     fields: Record<string, string>,
-    path = '/convert',
+    path = '/api/convert',
   ) {
     const { payload, contentType } = multipart(fields);
     return app.inject({
@@ -170,7 +170,7 @@ describe('Saved transformation results (e2e)', () => {
     ]);
     return app.inject({
       method: 'POST',
-      url: '/images/convert',
+      url: '/api/images/convert',
       headers: {
         ...(await cookieOf(as)),
         'content-type': `multipart/form-data; boundary=${boundary}`,
@@ -182,7 +182,7 @@ describe('Saved transformation results (e2e)', () => {
   const download = async (as: string | undefined, itemId: string) =>
     app.inject({
       method: 'GET',
-      url: `/transformations/history/${itemId}/download`,
+      url: `/api/transformations/history/${itemId}/download`,
       headers: await cookieOf(as),
     });
 
@@ -193,14 +193,14 @@ describe('Saved transformation results (e2e)', () => {
   ) =>
     app.inject({
       method: 'GET',
-      url: `/admin/users/${userId}/transformations/history/${itemId}/download`,
+      url: `/api/admin/users/${userId}/transformations/history/${itemId}/download`,
       headers: await cookieOf(as),
     });
 
   const history = async (as: string) => {
     const res = await app.inject({
       method: 'GET',
-      url: '/transformations/history',
+      url: '/api/transformations/history',
       headers: await cookieOf(as),
     });
     expect(res.statusCode).toBe(200);
@@ -300,6 +300,7 @@ describe('Saved transformation results (e2e)', () => {
     app = moduleRef.createNestApplication<NestFastifyApplication>(
       new FastifyAdapter({ routerOptions: { maxParamLength: 256 } }),
     ) as TestApp;
+    applyGlobalPrefix(app);
     app.useGlobalPipes(new ValidationPipe({ whitelist: true }));
     app.useGlobalFilters(new ProblemDetailsExceptionFilter());
     await setupHttp(app);
@@ -470,7 +471,7 @@ describe('Saved transformation results (e2e)', () => {
       );
       const res = await app.inject({
         method: 'POST',
-        url: '/convert',
+        url: '/api/convert',
         headers: { ...(await cookieOf(userId)), 'content-type': contentType },
         payload,
       });
@@ -812,7 +813,7 @@ describe('Saved transformation results (e2e)', () => {
       transaction.mockClear();
       await app.inject({
         method: 'GET',
-        url: `/transformations/history/${itemId}/download`,
+        url: `/api/transformations/history/${itemId}/download`,
         headers: cookie,
       });
       const touched = [...query.mock.calls, ...transaction.mock.calls].some(

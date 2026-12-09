@@ -23,7 +23,7 @@ describe('CookieService', () => {
     expect(header).toHaveBeenCalledWith('set-cookie', expect.any(Array));
     expect(cookies()).toEqual([
       'access_token=acc.jwt.value; Path=/; Max-Age=900; HttpOnly; Secure; SameSite=Strict',
-      'refresh_token=ref.jwt.value; Path=/auth/refresh; Max-Age=2592000; HttpOnly; Secure; SameSite=Strict',
+      'refresh_token=ref.jwt.value; Path=/api/auth/refresh; Max-Age=2592000; HttpOnly; Secure; SameSite=Strict',
     ]);
     expect(cookies().join()).not.toMatch(/domain/i);
   });
@@ -47,7 +47,7 @@ describe('CookieService', () => {
 
     expect(cookies()).toEqual([
       'access_token=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=Strict',
-      'refresh_token=; Path=/auth/refresh; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=Strict',
+      'refresh_token=; Path=/api/auth/refresh; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=Strict',
     ]);
   });
 

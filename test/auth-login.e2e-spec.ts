@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call */
 import { ValidationPipe } from '@nestjs/common';
+import { applyGlobalPrefix } from '@/core/http/http-setup';
 import {
   FastifyAdapter,
   NestFastifyApplication,
@@ -78,6 +79,7 @@ async function createApp(env: Record<string, string> = {}, failMail = false) {
   const app = moduleRef.createNestApplication<NestFastifyApplication>(
     new FastifyAdapter(),
   ) as TestApp;
+  applyGlobalPrefix(app);
   app.useGlobalPipes(new ValidationPipe({ whitelist: true }));
   await app.init();
   await app.getHttpAdapter().getInstance().ready();
@@ -132,7 +134,7 @@ const login = (
   email: string,
   password = PASSWORD,
   headers: Record<string, string> = {},
-) => post(app, '/auth/login', { email, password }, headers);
+) => post(app, '/api/auth/login', { email, password }, headers);
 
 const setCookies = (res: Res): string[] => {
   const raw = res.headers['set-cookie'];
@@ -169,7 +171,7 @@ describe('Auth login (e2e)', () => {
         `access_token=${cookieValue(res, 'access_token')}; Path=/; Max-Age=900; HttpOnly; Secure; SameSite=Strict`,
       );
       expect(cookieLine(res, 'refresh_token')).toBe(
-        `refresh_token=${cookieValue(res, 'refresh_token')}; Path=/auth/refresh; Max-Age=2592000; HttpOnly; Secure; SameSite=Strict`,
+        `refresh_token=${cookieValue(res, 'refresh_token')}; Path=/api/auth/refresh; Max-Age=2592000; HttpOnly; Secure; SameSite=Strict`,
       );
       expect(setCookies(res).join()).not.toMatch(/domain/i);
 
@@ -229,13 +231,16 @@ describe('Auth login (e2e)', () => {
       ['an empty password', { email: 'a@b.co', password: '' }],
       ['an oversized password', { email: 'a@b.co', password: 'x'.repeat(500) }],
     ])('rejects %s with 400', async (_name, payload) => {
-      const res = await post(ctx.app, '/auth/login', payload);
+      const res = await post(ctx.app, '/api/auth/login', payload);
 
       expect(res.statusCode).toBe(400);
     });
 
     it('does not expose login through GET', async () => {
-      const res = await ctx.app.inject({ method: 'GET', url: '/auth/login' });
+      const res = await ctx.app.inject({
+        method: 'GET',
+        url: '/api/auth/login',
+      });
 
       expect(res.statusCode).toBe(404);
     });
@@ -263,7 +268,7 @@ describe('Auth login (e2e)', () => {
 
       const res = await post(
         ctx.app,
-        '/auth/refresh',
+        '/api/auth/refresh',
         undefined,
         asCookie('refresh_token', user.refresh),
       );
@@ -276,7 +281,9 @@ describe('Auth login (e2e)', () => {
         sub: user.id,
         token_use: 'access',
       });
-      expect(cookieLine(res, 'refresh_token')).toContain('Path=/auth/refresh');
+      expect(cookieLine(res, 'refresh_token')).toContain(
+        'Path=/api/auth/refresh',
+      );
     });
 
     const sessionRows = (userId: string) =>
@@ -287,7 +294,7 @@ describe('Auth login (e2e)', () => {
     const refreshWith = (refresh: string) =>
       post(
         ctx.app,
-        '/auth/refresh',
+        '/api/auth/refresh',
         undefined,
         asCookie('refresh_token', refresh),
       );
@@ -413,7 +420,7 @@ describe('Auth login (e2e)', () => {
       ['no cookie', {}],
       ['a garbage cookie', asCookie('refresh_token', 'garbage')],
     ])('answers 401 invalid_session with %s', async (_name, headers) => {
-      const res = await post(ctx.app, '/auth/refresh', undefined, headers);
+      const res = await post(ctx.app, '/api/auth/refresh', undefined, headers);
 
       expect(res.statusCode).toBe(401);
       expect(res.json()).toMatchObject({ code: 'invalid_session' });
@@ -425,7 +432,7 @@ describe('Auth login (e2e)', () => {
 
       const res = await post(
         ctx.app,
-        '/auth/refresh',
+        '/api/auth/refresh',
         undefined,
         asCookie('refresh_token', user.access),
       );
@@ -436,10 +443,10 @@ describe('Auth login (e2e)', () => {
     it('reads the refresh token from the cookie only', async () => {
       const user = await signedIn();
 
-      const inBody = await post(ctx.app, '/auth/refresh', {
+      const inBody = await post(ctx.app, '/api/auth/refresh', {
         refresh_token: user.refresh,
       });
-      const inHeader = await post(ctx.app, '/auth/refresh', undefined, {
+      const inHeader = await post(ctx.app, '/api/auth/refresh', undefined, {
         authorization: `Bearer ${user.refresh}`,
         'x-refresh-token': user.refresh,
       });
@@ -457,7 +464,7 @@ describe('Auth login (e2e)', () => {
 
       const res = await post(
         ctx.app,
-        '/auth/refresh',
+        '/api/auth/refresh',
         undefined,
         asCookie('refresh_token', user.refresh),
       );
@@ -473,7 +480,7 @@ describe('Auth login (e2e)', () => {
 
       const res = await post(
         ctx.app,
-        '/auth/refresh',
+        '/api/auth/refresh',
         undefined,
         asCookie('refresh_token', user.refresh),
       );
@@ -484,7 +491,7 @@ describe('Auth login (e2e)', () => {
     it('answers 204 and clears both cookies on logout', async () => {
       const user = await signedIn();
 
-      const res = await post(ctx.app, '/auth/logout', undefined, {
+      const res = await post(ctx.app, '/api/auth/logout', undefined, {
         cookie: `access_token=${user.access}; refresh_token=${user.refresh}`,
       });
 
@@ -494,7 +501,7 @@ describe('Auth login (e2e)', () => {
         'access_token=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=Strict',
       );
       expect(cookieLine(res, 'refresh_token')).toBe(
-        'refresh_token=; Path=/auth/refresh; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=Strict',
+        'refresh_token=; Path=/api/auth/refresh; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=Strict',
       );
     });
 
@@ -502,7 +509,7 @@ describe('Auth login (e2e)', () => {
       ['no cookies', {}],
       ['invalid cookies', { cookie: 'access_token=bad; refresh_token=bad' }],
     ])('answers 204 and clears the cookies with %s', async (_name, headers) => {
-      const res = await post(ctx.app, '/auth/logout', undefined, headers);
+      const res = await post(ctx.app, '/api/auth/logout', undefined, headers);
 
       expect(res.statusCode).toBe(204);
       expect(setCookies(res)).toHaveLength(2);
@@ -510,13 +517,13 @@ describe('Auth login (e2e)', () => {
 
     it('revokes the refresh token on the server: refresh after logout is 401', async () => {
       const user = await signedIn();
-      await post(ctx.app, '/auth/logout', undefined, {
+      await post(ctx.app, '/api/auth/logout', undefined, {
         cookie: `access_token=${user.access}; refresh_token=${user.refresh}`,
       });
 
       const res = await post(
         ctx.app,
-        '/auth/refresh',
+        '/api/auth/refresh',
         undefined,
         asCookie('refresh_token', user.refresh),
       );
@@ -534,7 +541,7 @@ describe('Auth login (e2e)', () => {
       const user = await signedIn();
       const rotated = await post(
         ctx.app,
-        '/auth/refresh',
+        '/api/auth/refresh',
         undefined,
         asCookie('refresh_token', user.refresh),
       );
@@ -542,13 +549,13 @@ describe('Auth login (e2e)', () => {
 
       const out = await post(
         ctx.app,
-        '/auth/logout',
+        '/api/auth/logout',
         undefined,
         asCookie('access_token', cookieValue(rotated, 'access_token')),
       );
       const res = await post(
         ctx.app,
-        '/auth/refresh',
+        '/api/auth/refresh',
         undefined,
         asCookie('refresh_token', latest),
       );
@@ -561,12 +568,12 @@ describe('Auth login (e2e)', () => {
       const user = await signedIn();
       const other = await login(ctx.app, user.email);
 
-      await post(ctx.app, '/auth/logout', undefined, {
+      await post(ctx.app, '/api/auth/logout', undefined, {
         cookie: `access_token=${user.access}; refresh_token=${user.refresh}`,
       });
       const otherDevice = await post(
         ctx.app,
-        '/auth/refresh',
+        '/api/auth/refresh',
         undefined,
         asCookie('refresh_token', cookieValue(other, 'refresh_token')),
       );
@@ -583,7 +590,7 @@ describe('Auth login (e2e)', () => {
     afterAll(() => cleanup(ctx.app));
 
     const adminRoles = (headers: Record<string, string> = {}) =>
-      ctx.app.inject({ method: 'GET', url: '/admin/rbac/roles', headers });
+      ctx.app.inject({ method: 'GET', url: '/api/admin/rbac/roles', headers });
 
     it('authenticates a signed-in user (then RBAC denies: 403, not 401)', async () => {
       const { email } = await createUser(ctx.app);
@@ -663,11 +670,11 @@ describe('Auth login (e2e)', () => {
     });
 
     it.each([
-      '/auth/login',
-      '/auth/login/confirm',
-      '/auth/login/resend',
-      '/auth/refresh',
-      '/auth/logout',
+      '/api/auth/login',
+      '/api/auth/login/confirm',
+      '/api/auth/login/resend',
+      '/api/auth/refresh',
+      '/api/auth/logout',
     ])(
       'rejects an untrusted origin on %s even with the header',
       async (url) => {
@@ -687,7 +694,7 @@ describe('Auth login (e2e)', () => {
     );
 
     it('does not clear cookies for a rejected logout', async () => {
-      const res = await post(ctx.app, '/auth/logout', undefined, {
+      const res = await post(ctx.app, '/api/auth/logout', undefined, {
         origin: 'https://evil.example',
       });
 
@@ -715,7 +722,7 @@ describe('Auth login (e2e)', () => {
         origin: TRUSTED_ORIGIN,
         'x-csrf-protection': '1',
       });
-      const out = await post(ctx.app, '/auth/logout', undefined, {
+      const out = await post(ctx.app, '/api/auth/logout', undefined, {
         origin: TRUSTED_ORIGIN,
         'x-csrf-protection': '1',
       });
@@ -779,7 +786,7 @@ describe('Auth login (e2e)', () => {
       for (let i = 0; i < 3; i++) {
         const res = await post(
           ctx.app,
-          '/auth/refresh',
+          '/api/auth/refresh',
           undefined,
           asCookie('refresh_token', refresh),
         );
@@ -805,7 +812,7 @@ describe('Auth login (e2e)', () => {
     const lastCode = (email: string) =>
       ctx.sent.filter((m) => m.email === email).at(-1)!.secret;
     const confirm = (payload: object) =>
-      post(ctx.app, '/auth/login/confirm', payload);
+      post(ctx.app, '/api/auth/login/confirm', payload);
     const shiftSentAt = (attemptId: string, seconds: number) =>
       ctx.app.db.query(
         `UPDATE login_attempts SET last_sent_at = now() - make_interval(secs => $2) WHERE id = $1`,
@@ -840,7 +847,9 @@ describe('Auth login (e2e)', () => {
       expect(ok.statusCode).toBe(204);
       expect(ok.body).toBe('');
       expect(cookieLine(ok, 'access_token')).toContain('HttpOnly');
-      expect(cookieLine(ok, 'refresh_token')).toContain('Path=/auth/refresh');
+      expect(cookieLine(ok, 'refresh_token')).toContain(
+        'Path=/api/auth/refresh',
+      );
 
       const again = await confirm({
         attemptId: body.attemptId,
@@ -1014,7 +1023,7 @@ describe('Auth login (e2e)', () => {
       const { email, body } = await startLogin();
       const first = lastCode(email);
       const resend = (attemptId: string) =>
-        post(ctx.app, '/auth/login/resend', { attemptId });
+        post(ctx.app, '/api/auth/login/resend', { attemptId });
 
       const tooSoon = await resend(body.attemptId);
       expect(tooSoon.statusCode).toBe(429);
@@ -1046,10 +1055,10 @@ describe('Auth login (e2e)', () => {
       const { email, body } = await startLogin();
       await confirm({ attemptId: body.attemptId, code: lastCode(email) });
 
-      const finished = await post(ctx.app, '/auth/login/resend', {
+      const finished = await post(ctx.app, '/api/auth/login/resend', {
         attemptId: body.attemptId,
       });
-      const unknown = await post(ctx.app, '/auth/login/resend', {
+      const unknown = await post(ctx.app, '/api/auth/login/resend', {
         attemptId: '0b8b6f4e-6a53-4b0c-9a51-0d3d7a4c9f10',
       });
 
@@ -1066,7 +1075,7 @@ describe('Auth login (e2e)', () => {
         });
       }
 
-      const res = await post(ctx.app, '/auth/login/resend', {
+      const res = await post(ctx.app, '/api/auth/login/resend', {
         attemptId: body.attemptId,
       });
 
@@ -1084,7 +1093,7 @@ describe('Auth login (e2e)', () => {
       await shiftSentAt(body.attemptId, 61);
       const sentBefore = ctx.sent.filter((m) => m.email === email).length;
 
-      const resend = await post(ctx.app, '/auth/login/resend', {
+      const resend = await post(ctx.app, '/api/auth/login/resend', {
         attemptId: body.attemptId,
       });
       const verify = await confirm({
@@ -1116,7 +1125,7 @@ describe('Auth login (e2e)', () => {
         });
       }
       await shiftSentAt(body.attemptId, 61);
-      const resend = await post(ctx.app, '/auth/login/resend', {
+      const resend = await post(ctx.app, '/api/auth/login/resend', {
         attemptId: body.attemptId,
       });
       expect(resend.statusCode).toBe(202);
@@ -1205,7 +1214,7 @@ describe('Auth login (e2e)', () => {
 
       const res = await post(
         ctx.app,
-        '/auth/refresh',
+        '/api/auth/refresh',
         undefined,
         asCookie('refresh_token', cookieValue(ok, 'refresh_token')),
       );
@@ -1236,15 +1245,15 @@ describe('Auth login (e2e)', () => {
 
       const get = await ctx.app.inject({
         method: 'GET',
-        url: `/auth/login/confirm?token=${token}`,
+        url: `/api/auth/login/confirm?token=${token}`,
       });
       expect(get.statusCode).toBe(404);
 
-      const ok = await post(ctx.app, '/auth/login/confirm', { token });
+      const ok = await post(ctx.app, '/api/auth/login/confirm', { token });
       expect(ok.statusCode).toBe(204);
       expect(cookieLine(ok, 'access_token')).toBeDefined();
 
-      const reuse = await post(ctx.app, '/auth/login/confirm', { token });
+      const reuse = await post(ctx.app, '/api/auth/login/confirm', { token });
       expect(reuse.statusCode).toBe(400);
     });
 
@@ -1255,13 +1264,13 @@ describe('Auth login (e2e)', () => {
       const token = ctx.sent.find((m) => m.email === email)!.secret;
 
       for (let i = 0; i < 6; i++) {
-        const bad = await post(ctx.app, '/auth/login/confirm', {
+        const bad = await post(ctx.app, '/api/auth/login/confirm', {
           token: `${attemptId}.${'A'.repeat(43)}`,
         });
         expect(bad.statusCode).toBe(400);
       }
 
-      const ok = await post(ctx.app, '/auth/login/confirm', { token });
+      const ok = await post(ctx.app, '/api/auth/login/confirm', { token });
       expect(ok.statusCode).toBe(204);
     });
 
@@ -1275,18 +1284,20 @@ describe('Auth login (e2e)', () => {
         [attemptId],
       );
 
-      const resend = await post(ctx.app, '/auth/login/resend', { attemptId });
+      const resend = await post(ctx.app, '/api/auth/login/resend', {
+        attemptId,
+      });
       const newToken = ctx.sent.filter((m) => m.email === email).at(-1)!.secret;
 
       expect(resend.statusCode).toBe(202);
       expect(resend.json().method).toBe('magic_link');
       expect(newToken).not.toBe(oldToken);
       expect(
-        (await post(ctx.app, '/auth/login/confirm', { token: oldToken }))
+        (await post(ctx.app, '/api/auth/login/confirm', { token: oldToken }))
           .statusCode,
       ).toBe(400);
       expect(
-        (await post(ctx.app, '/auth/login/confirm', { token: newToken }))
+        (await post(ctx.app, '/api/auth/login/confirm', { token: newToken }))
           .statusCode,
       ).toBe(204);
     });

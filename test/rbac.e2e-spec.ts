@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call */
 import { ValidationPipe } from '@nestjs/common';
+import { applyGlobalPrefix } from '@/core/http/http-setup';
 import {
   FastifyAdapter,
   NestFastifyApplication,
@@ -55,6 +56,7 @@ async function createApp(): Promise<TestApp> {
   const app = moduleRef.createNestApplication<NestFastifyApplication>(
     new FastifyAdapter(),
   ) as TestApp;
+  applyGlobalPrefix(app);
   app.useGlobalPipes(new ValidationPipe({ whitelist: true }));
   await app.init();
   await app.getHttpAdapter().getInstance().ready();
@@ -152,7 +154,7 @@ describe('RBAC admin API (e2e)', () => {
 
   describe('access control', () => {
     it('answers 401 without an authenticated user', async () => {
-      const res = await call('GET', '/admin/rbac/roles');
+      const res = await call('GET', '/api/admin/rbac/roles');
 
       expect(res.statusCode).toBe(401);
     });
@@ -160,15 +162,15 @@ describe('RBAC admin API (e2e)', () => {
     it('answers 403 to a user without rbac@manage, on every route family', async () => {
       const id = '00000000-0000-4000-8000-000000000000';
       const checks: [Parameters<typeof call>[0], string][] = [
-        ['GET', '/admin/rbac/roles'],
-        ['POST', '/admin/rbac/roles'],
-        ['GET', '/admin/rbac/permissions'],
-        ['GET', '/admin/rbac/grants'],
-        ['GET', `/admin/rbac/users/${plainUserId}/roles`],
-        ['PUT', `/admin/rbac/users/${plainUserId}/roles`],
+        ['GET', '/api/admin/rbac/roles'],
+        ['POST', '/api/admin/rbac/roles'],
+        ['GET', '/api/admin/rbac/permissions'],
+        ['GET', '/api/admin/rbac/grants'],
+        ['GET', `/api/admin/rbac/users/${plainUserId}/roles`],
+        ['PUT', `/api/admin/rbac/users/${plainUserId}/roles`],
         // Existence is not revealed: 403, not 404.
-        ['GET', `/admin/rbac/roles/${id}`],
-        ['DELETE', `/admin/rbac/roles/${id}`],
+        ['GET', `/api/admin/rbac/roles/${id}`],
+        ['DELETE', `/api/admin/rbac/roles/${id}`],
       ];
 
       for (const [method, url] of checks) {
@@ -181,13 +183,17 @@ describe('RBAC admin API (e2e)', () => {
     });
 
     it('does not reveal roles in the 403 body', async () => {
-      const res = await call('GET', '/admin/rbac/roles', { user: plainUserId });
+      const res = await call('GET', '/api/admin/rbac/roles', {
+        user: plainUserId,
+      });
 
       expect(res.body).not.toMatch(/admin|role/i);
     });
 
     it('answers 403 permission_denied for an active user without the permission', async () => {
-      const res = await call('GET', '/admin/rbac/roles', { user: plainUserId });
+      const res = await call('GET', '/api/admin/rbac/roles', {
+        user: plainUserId,
+      });
 
       expect(res.statusCode).toBe(403);
       expect(res.json()).toMatchObject({ code: 'permission_denied' });
@@ -199,7 +205,7 @@ describe('RBAC admin API (e2e)', () => {
         .issuePair(adminId);
       const res = await app.inject({
         method: 'POST',
-        url: '/admin/rbac/roles',
+        url: '/api/admin/rbac/roles',
         payload: {},
         headers: {
           cookie: `access_token=${access}`,
@@ -217,14 +223,14 @@ describe('RBAC admin API (e2e)', () => {
         blocked,
       ]);
 
-      const res = await call('GET', '/admin/rbac/roles', { user: blocked });
+      const res = await call('GET', '/api/admin/rbac/roles', { user: blocked });
 
       expect(res.statusCode).toBe(401);
       expect(res.json()).toMatchObject({ code: 'invalid_session' });
     });
 
     it('answers 401 for a valid token of a user that does not exist', async () => {
-      const res = await call('GET', '/admin/rbac/roles', {
+      const res = await call('GET', '/api/admin/rbac/roles', {
         user: '00000000-0000-4000-8000-0000000000ff',
       });
 
@@ -235,7 +241,7 @@ describe('RBAC admin API (e2e)', () => {
     it('answers 401 for a garbage access token', async () => {
       const res = await app.inject({
         method: 'GET',
-        url: '/admin/rbac/roles',
+        url: '/api/admin/rbac/roles',
         headers: { cookie: 'access_token=not-a-jwt' },
       });
 
@@ -247,7 +253,7 @@ describe('RBAC admin API (e2e)', () => {
         adminId,
       ]);
 
-      const res = await asAdmin('GET', '/admin/rbac/roles');
+      const res = await asAdmin('GET', '/api/admin/rbac/roles');
       await app.db.query("UPDATE users SET status = 'active' WHERE id = $1", [
         adminId,
       ]);
@@ -260,7 +266,7 @@ describe('RBAC admin API (e2e)', () => {
     it('creates, reads, replaces and deletes a role', async () => {
       const name = unique('editor');
 
-      const created = await asAdmin('POST', '/admin/rbac/roles', {
+      const created = await asAdmin('POST', '/api/admin/rbac/roles', {
         name: name.toUpperCase(),
         description: '  Edits things ',
       });
@@ -272,18 +278,22 @@ describe('RBAC admin API (e2e)', () => {
         description: 'Edits things',
       });
 
-      const list = await asAdmin('GET', '/admin/rbac/roles');
+      const list = await asAdmin('GET', '/api/admin/rbac/roles');
       expect(list.statusCode).toBe(200);
       expect(list.json().map((r: { id: string }) => r.id)).toContain(role.id);
 
-      const fetched = await asAdmin('GET', `/admin/rbac/roles/${role.id}`);
+      const fetched = await asAdmin('GET', `/api/admin/rbac/roles/${role.id}`);
       expect(fetched.json()).toEqual(role);
 
       const renamed = unique('editor2');
-      const replaced = await asAdmin('PUT', `/admin/rbac/roles/${role.id}`, {
-        name: renamed,
-        description: '',
-      });
+      const replaced = await asAdmin(
+        'PUT',
+        `/api/admin/rbac/roles/${role.id}`,
+        {
+          name: renamed,
+          description: '',
+        },
+      );
       expect(replaced.statusCode).toBe(200);
       expect(replaced.json()).toEqual({
         id: role.id,
@@ -291,19 +301,24 @@ describe('RBAC admin API (e2e)', () => {
         description: null,
       });
 
-      const deleted = await asAdmin('DELETE', `/admin/rbac/roles/${role.id}`);
+      const deleted = await asAdmin(
+        'DELETE',
+        `/api/admin/rbac/roles/${role.id}`,
+      );
       expect(deleted.statusCode).toBe(204);
       expect(deleted.body).toBe('');
 
-      const gone = await asAdmin('GET', `/admin/rbac/roles/${role.id}`);
+      const gone = await asAdmin('GET', `/api/admin/rbac/roles/${role.id}`);
       expect(gone.statusCode).toBe(404);
     });
 
     it('rejects a duplicate name (409) and invalid input (400)', async () => {
       const name = unique('dup');
-      await asAdmin('POST', '/admin/rbac/roles', { name });
+      await asAdmin('POST', '/api/admin/rbac/roles', { name });
 
-      const duplicate = await asAdmin('POST', '/admin/rbac/roles', { name });
+      const duplicate = await asAdmin('POST', '/api/admin/rbac/roles', {
+        name,
+      });
       expect(duplicate.statusCode).toBe(409);
 
       for (const payload of [
@@ -313,18 +328,18 @@ describe('RBAC admin API (e2e)', () => {
         { name: 'ok', description: 'x'.repeat(501) },
         {},
       ]) {
-        const res = await asAdmin('POST', '/admin/rbac/roles', payload);
+        const res = await asAdmin('POST', '/api/admin/rbac/roles', payload);
         expect([payload, res.statusCode]).toEqual([payload, 400]);
       }
     });
 
     it('answers 400 for a malformed id and 404 for an unknown one', async () => {
-      const bad = await asAdmin('GET', '/admin/rbac/roles/not-a-uuid');
+      const bad = await asAdmin('GET', '/api/admin/rbac/roles/not-a-uuid');
       expect(bad.statusCode).toBe(400);
 
       const unknown = await asAdmin(
         'DELETE',
-        '/admin/rbac/roles/00000000-0000-4000-8000-000000000000',
+        '/api/admin/rbac/roles/00000000-0000-4000-8000-000000000000',
       );
       expect(unknown.statusCode).toBe(404);
     });
@@ -333,7 +348,7 @@ describe('RBAC admin API (e2e)', () => {
   describe('permissions and grants', () => {
     it('manages permissions with unique actions', async () => {
       const name = unique('perm');
-      const created = await asAdmin('POST', '/admin/rbac/permissions', {
+      const created = await asAdmin('POST', '/api/admin/rbac/permissions', {
         name,
         actions: ['Read', 'update'],
       });
@@ -343,39 +358,42 @@ describe('RBAC admin API (e2e)', () => {
         actions: ['read', 'update'],
       });
 
-      const duplicates = await asAdmin('POST', '/admin/rbac/permissions', {
+      const duplicates = await asAdmin('POST', '/api/admin/rbac/permissions', {
         name: unique('perm'),
         actions: ['read', 'READ'],
       });
       expect(duplicates.statusCode).toBe(400);
 
-      const empty = await asAdmin('POST', '/admin/rbac/permissions', {
+      const empty = await asAdmin('POST', '/api/admin/rbac/permissions', {
         name: unique('perm'),
         actions: [],
       });
       expect(empty.statusCode).toBe(400);
 
       const id = created.json().id;
-      const deleted = await asAdmin('DELETE', `/admin/rbac/permissions/${id}`);
+      const deleted = await asAdmin(
+        'DELETE',
+        `/api/admin/rbac/permissions/${id}`,
+      );
       expect(deleted.statusCode).toBe(204);
     });
 
     it('covers grants: all actions, explicit actions, conflicts and in-use checks', async () => {
       const permission = (
-        await asAdmin('POST', '/admin/rbac/permissions', {
+        await asAdmin('POST', '/api/admin/rbac/permissions', {
           name: unique('perm'),
           actions: ['read', 'update'],
         })
       ).json();
       const allRole = (
-        await asAdmin('POST', '/admin/rbac/roles', { name: unique('all') })
+        await asAdmin('POST', '/api/admin/rbac/roles', { name: unique('all') })
       ).json();
       const someRole = (
-        await asAdmin('POST', '/admin/rbac/roles', { name: unique('some') })
+        await asAdmin('POST', '/api/admin/rbac/roles', { name: unique('some') })
       ).json();
 
       // Omitted actions mean all current and future actions.
-      const all = await asAdmin('POST', '/admin/rbac/grants', {
+      const all = await asAdmin('POST', '/api/admin/rbac/grants', {
         roleId: allRole.id,
         permissionId: permission.id,
       });
@@ -385,7 +403,7 @@ describe('RBAC admin API (e2e)', () => {
         actions: ['read', 'update'],
       });
 
-      const some = await asAdmin('POST', '/admin/rbac/grants', {
+      const some = await asAdmin('POST', '/api/admin/rbac/grants', {
         roleId: someRole.id,
         permissionId: permission.id,
         actions: ['update'],
@@ -397,7 +415,7 @@ describe('RBAC admin API (e2e)', () => {
       });
 
       // One grant per role-permission pair.
-      const again = await asAdmin('POST', '/admin/rbac/grants', {
+      const again = await asAdmin('POST', '/api/admin/rbac/grants', {
         roleId: someRole.id,
         permissionId: permission.id,
       });
@@ -406,7 +424,7 @@ describe('RBAC admin API (e2e)', () => {
       // Actions must belong to the permission.
       const foreign = await asAdmin(
         'PUT',
-        `/admin/rbac/grants/${some.json().id}`,
+        `/api/admin/rbac/grants/${some.json().id}`,
         {
           roleId: someRole.id,
           permissionId: permission.id,
@@ -416,7 +434,7 @@ describe('RBAC admin API (e2e)', () => {
       expect(foreign.statusCode).toBe(400);
 
       // Unknown references.
-      const missing = await asAdmin('POST', '/admin/rbac/grants', {
+      const missing = await asAdmin('POST', '/api/admin/rbac/grants', {
         roleId: '00000000-0000-4000-8000-000000000000',
         permissionId: permission.id,
       });
@@ -425,45 +443,49 @@ describe('RBAC admin API (e2e)', () => {
       // An explicit grant blocks removing its action; an all-actions grant does not.
       const removeUsed = await asAdmin(
         'PUT',
-        `/admin/rbac/permissions/${permission.id}`,
+        `/api/admin/rbac/permissions/${permission.id}`,
         { name: permission.name, actions: ['read'] },
       );
       expect(removeUsed.statusCode).toBe(409);
 
       const addAction = await asAdmin(
         'PUT',
-        `/admin/rbac/permissions/${permission.id}`,
+        `/api/admin/rbac/permissions/${permission.id}`,
         { name: permission.name, actions: ['read', 'update', 'list'] },
       );
       expect(addAction.statusCode).toBe(200);
       const followed = await asAdmin(
         'GET',
-        `/admin/rbac/grants/${all.json().id}`,
+        `/api/admin/rbac/grants/${all.json().id}`,
       );
       expect(followed.json().actions).toEqual(['read', 'update', 'list']);
 
       // Neither role nor permission can go while grants reference them.
       const roleInUse = await asAdmin(
         'DELETE',
-        `/admin/rbac/roles/${allRole.id}`,
+        `/api/admin/rbac/roles/${allRole.id}`,
       );
       expect(roleInUse.statusCode).toBe(409);
       const permissionInUse = await asAdmin(
         'DELETE',
-        `/admin/rbac/permissions/${permission.id}`,
+        `/api/admin/rbac/permissions/${permission.id}`,
       );
       expect(permissionInUse.statusCode).toBe(409);
 
       for (const grant of [all, some]) {
         const res = await asAdmin(
           'DELETE',
-          `/admin/rbac/grants/${grant.json().id}`,
+          `/api/admin/rbac/grants/${grant.json().id}`,
         );
         expect(res.statusCode).toBe(204);
       }
       expect(
-        (await asAdmin('DELETE', `/admin/rbac/permissions/${permission.id}`))
-          .statusCode,
+        (
+          await asAdmin(
+            'DELETE',
+            `/api/admin/rbac/permissions/${permission.id}`,
+          )
+        ).statusCode,
       ).toBe(204);
     });
   });
@@ -474,13 +496,14 @@ describe('RBAC admin API (e2e)', () => {
 
       // No roles: denied.
       expect(
-        (await call('GET', '/admin/rbac/roles', { user: userId })).statusCode,
+        (await call('GET', '/api/admin/rbac/roles', { user: userId }))
+          .statusCode,
       ).toBe(403);
 
       // Granting the admin role takes effect immediately.
       const assigned = await asAdmin(
         'PUT',
-        `/admin/rbac/users/${userId}/roles`,
+        `/api/admin/rbac/users/${userId}/roles`,
         {
           roleIds: [adminRoleId],
         },
@@ -488,16 +511,20 @@ describe('RBAC admin API (e2e)', () => {
       expect(assigned.statusCode).toBe(200);
       expect(assigned.json()).toEqual({ userId, roleIds: [adminRoleId] });
       expect(
-        (await call('GET', '/admin/rbac/roles', { user: userId })).statusCode,
+        (await call('GET', '/api/admin/rbac/roles', { user: userId }))
+          .statusCode,
       ).toBe(200);
 
-      const read = await asAdmin('GET', `/admin/rbac/users/${userId}/roles`);
+      const read = await asAdmin(
+        'GET',
+        `/api/admin/rbac/users/${userId}/roles`,
+      );
       expect(read.json()).toEqual({ userId, roleIds: [adminRoleId] });
 
       // An empty list removes all access.
       const cleared = await asAdmin(
         'PUT',
-        `/admin/rbac/users/${userId}/roles`,
+        `/api/admin/rbac/users/${userId}/roles`,
         {
           roleIds: [],
         },
@@ -505,13 +532,14 @@ describe('RBAC admin API (e2e)', () => {
       expect(cleared.statusCode).toBe(200);
       expect(cleared.json()).toEqual({ userId, roleIds: [] });
       expect(
-        (await call('GET', '/admin/rbac/roles', { user: userId })).statusCode,
+        (await call('GET', '/api/admin/rbac/roles', { user: userId }))
+          .statusCode,
       ).toBe(403);
     });
 
     it('picks up a policy change written straight to the database', async () => {
       const userId = await createUser('direct');
-      await call('GET', '/admin/rbac/roles', { user: userId }); // snapshot is warm
+      await call('GET', '/api/admin/rbac/roles', { user: userId }); // snapshot is warm
 
       await app.db.query(
         `INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)`,
@@ -520,14 +548,15 @@ describe('RBAC admin API (e2e)', () => {
       await bumpVersion();
 
       expect(
-        (await call('GET', '/admin/rbac/roles', { user: userId })).statusCode,
+        (await call('GET', '/api/admin/rbac/roles', { user: userId }))
+          .statusCode,
       ).toBe(200);
     });
 
     it('rejects duplicate and unknown role ids (400) and an unknown user (404)', async () => {
       const dup = await asAdmin(
         'PUT',
-        `/admin/rbac/users/${plainUserId}/roles`,
+        `/api/admin/rbac/users/${plainUserId}/roles`,
         {
           roleIds: [adminRoleId, adminRoleId],
         },
@@ -536,14 +565,14 @@ describe('RBAC admin API (e2e)', () => {
 
       const unknownRole = await asAdmin(
         'PUT',
-        `/admin/rbac/users/${plainUserId}/roles`,
+        `/api/admin/rbac/users/${plainUserId}/roles`,
         { roleIds: ['00000000-0000-4000-8000-000000000000'] },
       );
       expect(unknownRole.statusCode).toBe(400);
 
       const unknownUser = await asAdmin(
         'GET',
-        '/admin/rbac/users/00000000-0000-4000-8000-000000000000/roles',
+        '/api/admin/rbac/users/00000000-0000-4000-8000-000000000000/roles',
       );
       expect(unknownUser.statusCode).toBe(404);
     });
@@ -553,9 +582,11 @@ describe('RBAC admin API (e2e)', () => {
         'SELECT version FROM rbac_policy_state WHERE id = 1',
       );
 
-      await asAdmin('POST', '/admin/rbac/roles', { name: unique('versioned') });
+      await asAdmin('POST', '/api/admin/rbac/roles', {
+        name: unique('versioned'),
+      });
       // A rejected change must not bump it.
-      await asAdmin('POST', '/admin/rbac/roles', { name: '' });
+      await asAdmin('POST', '/api/admin/rbac/roles', { name: '' });
 
       const after: { version: number }[] = await app.db.query(
         'SELECT version FROM rbac_policy_state WHERE id = 1',
@@ -570,7 +601,7 @@ describe('RBAC admin API (e2e)', () => {
 
       const res = await app.inject({
         method: 'POST',
-        url: '/auth/register',
+        url: '/api/auth/register',
         payload: { email, password: 'Passw0rd-e2e' },
       });
       expect(res.statusCode).toBe(201);

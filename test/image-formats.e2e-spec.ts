@@ -17,7 +17,7 @@ import {
 
 import { AppModule } from '../src/core/app/app.module';
 import { ConfigService } from '../src/core/config/config.service';
-import { setupHttp } from '../src/core/http/http-setup';
+import { applyGlobalPrefix, setupHttp } from '../src/core/http/http-setup';
 import { ProblemDetailsExceptionFilter } from '../src/modules/auth/errors/problem-details-exception.filter';
 import { MailService } from '../src/modules/auth/services/mail.service';
 import { TokenService } from '../src/modules/auth/services/token.service';
@@ -178,7 +178,7 @@ describe('Image transformation (e2e)', () => {
       : { payload: parts.raw, contentType: parts.contentType };
     return app.inject({
       method: 'POST',
-      url: '/images/convert',
+      url: '/api/images/convert',
       headers: {
         ...(await cookieOf(as)),
         'content-type': contentType,
@@ -232,6 +232,7 @@ describe('Image transformation (e2e)', () => {
     app = moduleRef.createNestApplication<NestFastifyApplication>(
       new FastifyAdapter({ routerOptions: { maxParamLength: 256 } }),
     ) as TestApp;
+    applyGlobalPrefix(app);
     app.useGlobalPipes(new ValidationPipe({ whitelist: true }));
     app.useGlobalFilters(new ProblemDetailsExceptionFilter());
     await setupHttp(app);
@@ -284,7 +285,7 @@ describe('Image transformation (e2e)', () => {
     const get = async (as?: string) =>
       app.inject({
         method: 'GET',
-        url: '/images/convert/formats',
+        url: '/api/images/convert/formats',
         headers: await cookieOf(as),
       });
 

@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return, @typescript-eslint/require-await */
 import { ValidationPipe } from '@nestjs/common';
+import { applyGlobalPrefix } from '@/core/http/http-setup';
 import {
   FastifyAdapter,
   NestFastifyApplication,
@@ -65,6 +66,7 @@ async function createApp(
   const app = moduleRef.createNestApplication<NestFastifyApplication>(
     new FastifyAdapter({ routerOptions: { maxParamLength: 256 } }),
   ) as TestApp;
+  applyGlobalPrefix(app);
   app.useGlobalPipes(new ValidationPipe({ whitelist: true }));
   app.useGlobalFilters(new ProblemDetailsExceptionFilter());
   await app.init();
@@ -153,7 +155,7 @@ describe('Admin users list (e2e)', () => {
     const cookie = as ? await cookieFor(as, target) : undefined;
     return target.inject({
       method: 'GET',
-      url: `/admin/users${query}`,
+      url: `/api/admin/users${query}`,
       headers: { ...(cookie ? { cookie } : {}), ...headers },
     });
   }
@@ -226,7 +228,7 @@ describe('Admin users list (e2e)', () => {
     it('401 for a garbage cookie', async () => {
       const res = await app.inject({
         method: 'GET',
-        url: '/admin/users',
+        url: '/api/admin/users',
         headers: { cookie: 'access_token=nope' },
       });
       expect(res.statusCode).toBe(401);
@@ -761,7 +763,7 @@ describe('Admin users list (e2e)', () => {
         app,
         new DocumentBuilder().setTitle('test').build(),
       );
-      const op = (doc.paths as any)['/admin/users'].get;
+      const op = (doc.paths as any)['/api/admin/users'].get;
       expect(op.parameters.map((p: any) => p.name).sort()).toEqual(
         ['cursor', 'limit', 'order', 'q', 'searchBy', 'sort', 'status'].sort(),
       );

@@ -11,7 +11,7 @@ export const IDEMPOTENCY_HEADER = 'idempotency-key';
 
 /** The path only: neither the job id nor the receipt is part of the URL. */
 export const statusUrl = (userId: string): string =>
-  `/users/${userId}/deletion-status`;
+  `/api/users/${userId}/deletion-status`;
 
 export const newJobId = (): string => randomBytes(16).toString('hex');
 

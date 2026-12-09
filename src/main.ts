@@ -13,7 +13,8 @@ import {
 } from 'typeorm-transactional';
 
 import { AppModule } from './core/app/app.module';
-import { setupHttp } from './core/http/http-setup';
+import { applyGlobalPrefix, setupHttp } from './core/http/http-setup';
+import { buildSwaggerServers } from './core/http/swagger-servers';
 import { ConfigService } from '@/core/config/config.service';
 import { ProblemDetailsExceptionFilter } from '@/modules/auth/errors/problem-details-exception.filter';
 
@@ -29,6 +30,7 @@ async function bootstrap() {
 
   await app.register(compression);
   await setupHttp(app);
+  applyGlobalPrefix(app);
 
   app.useGlobalPipes(
     new ValidationPipe({
@@ -57,11 +59,21 @@ async function bootstrap() {
 
   // Interactive API docs; not exposed in production.
   if (String(configService.get('NODE_ENV')) !== 'production') {
-    const swaggerConfig = new DocumentBuilder()
+    const swaggerBuilder = new DocumentBuilder()
       .setTitle('NestJS Monolith API')
       .setVersion('1.0')
-      .addCookieAuth('access_token')
-      .build();
+      .addCookieAuth('access_token');
+    const servers = buildSwaggerServers({
+      port: configService.get('PORT'),
+      apiPublicUrl: configService.get('API_PUBLIC_URL'),
+      devUrl: configService.get('SWAGGER_DEV_URL'),
+      stagingUrl: configService.get('SWAGGER_STAGING_URL'),
+      productionUrl: configService.get('SWAGGER_PRODUCTION_URL'),
+    });
+    for (const { url, description } of servers) {
+      swaggerBuilder.addServer(url, description);
+    }
+    const swaggerConfig = swaggerBuilder.build();
     SwaggerModule.setup(
       'docs',
       app,

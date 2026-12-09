@@ -63,7 +63,7 @@ export class DeletionAcceptedDto {
   jobId!: string;
 
   @ApiProperty({
-    example: '/users/3f2b9c1e-6a1d-4c57-9a3f-0d2f7b1c8e44/deletion-status',
+    example: '/api/users/3f2b9c1e-6a1d-4c57-9a3f-0d2f7b1c8e44/deletion-status',
     description: 'A path only: the receipt is sent in `Deletion-Receipt`.',
   })
   statusUrl!: string;

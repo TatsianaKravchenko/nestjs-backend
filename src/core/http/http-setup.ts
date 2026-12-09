@@ -89,3 +89,15 @@ export async function setupHttp(app: NestFastifyApplication): Promise<void> {
     limits: { fileSize: MAX_UPLOAD_BYTES, files: 1, fields: 0, parts: 2 },
   });
 }
+
+/** Every route is served under `/api`, except the infrastructure probes. */
+export const API_PREFIX = 'api';
+export const API_PREFIX_EXCLUDES = ['health', 'health/ready'];
+
+/**
+ * Global route prefix shared by `main.ts` and the e2e tests. Must run before
+ * the OpenAPI document is built so the documented paths carry the prefix.
+ */
+export function applyGlobalPrefix(app: NestFastifyApplication): void {
+  app.setGlobalPrefix(API_PREFIX, { exclude: API_PREFIX_EXCLUDES });
+}

@@ -16,7 +16,7 @@ import {
 
 import { AppModule } from '../src/core/app/app.module';
 import { ConfigService } from '../src/core/config/config.service';
-import { setupHttp } from '../src/core/http/http-setup';
+import { applyGlobalPrefix, setupHttp } from '../src/core/http/http-setup';
 import { ProblemDetailsExceptionFilter } from '../src/modules/auth/errors/problem-details-exception.filter';
 import { MailService } from '../src/modules/auth/services/mail.service';
 import { TokenService } from '../src/modules/auth/services/token.service';
@@ -70,6 +70,7 @@ async function createApp(storageDir: string): Promise<TestApp> {
   const app = moduleRef.createNestApplication<NestFastifyApplication>(
     new FastifyAdapter({ routerOptions: { maxParamLength: 256 } }),
   ) as TestApp;
+  applyGlobalPrefix(app);
   app.useGlobalPipes(new ValidationPipe({ whitelist: true }));
   app.useGlobalFilters(new ProblemDetailsExceptionFilter());
   await setupHttp(app);
@@ -170,7 +171,7 @@ describe('User deletion (e2e)', () => {
 
   /** Starts a challenge for `id` and returns what the client needs to confirm. */
   async function challenge(id: string) {
-    const res = await send('POST', `/users/${id}/deletion-challenge`, id);
+    const res = await send('POST', `/api/users/${id}/deletion-challenge`, id);
     expect(res.statusCode).toBe(202);
     return { challengeId: res.json().challengeId as string, code: lastOtp() };
   }
@@ -181,7 +182,7 @@ describe('User deletion (e2e)', () => {
     key: string | undefined = newKey(),
     as: string | undefined = id,
   ) =>
-    send('POST', `/users/${id}/deletion-confirm`, as, {
+    send('POST', `/api/users/${id}/deletion-confirm`, as, {
       body,
       headers: key ? { 'idempotency-key': key } : {},
     });
@@ -202,7 +203,7 @@ describe('User deletion (e2e)', () => {
   };
 
   const statusByReceipt = (id: string, receipt: string, ip?: string) =>
-    send('GET', `/users/${id}/deletion-status`, undefined, {
+    send('GET', `/api/users/${id}/deletion-status`, undefined, {
       headers: { 'deletion-receipt': receipt },
       remoteAddress: ip,
     });
@@ -278,7 +279,7 @@ describe('User deletion (e2e)', () => {
   describe('POST /users/:id/deletion-challenge', () => {
     it('sends a 6-digit OTP to the current email and never returns the secret', async () => {
       const id = await createUser('challenge');
-      const res = await send('POST', `/users/${id}/deletion-challenge`, id);
+      const res = await send('POST', `/api/users/${id}/deletion-challenge`, id);
 
       expect(res.statusCode).toBe(202);
       expect(res.json()).toMatchObject({
@@ -296,7 +297,11 @@ describe('User deletion (e2e)', () => {
       env.DELETION_CONFIRMATION_METHOD = 'magic_link';
       try {
         const id = await createUser('magic');
-        const res = await send('POST', `/users/${id}/deletion-challenge`, id);
+        const res = await send(
+          'POST',
+          `/api/users/${id}/deletion-challenge`,
+          id,
+        );
         expect(res.statusCode).toBe(202);
         const url = new URL(mail.sendDeletionMagicLink.mock.calls[0][1]);
         expect(url.search).toBe('');
@@ -318,12 +323,12 @@ describe('User deletion (e2e)', () => {
       const id = await createUser('auth-self');
       const other = await createUser('auth-other');
       expect(
-        (await send('POST', `/users/${id}/deletion-challenge`, undefined))
+        (await send('POST', `/api/users/${id}/deletion-challenge`, undefined))
           .statusCode,
       ).toBe(401);
       const foreign = await send(
         'POST',
-        `/users/${other}/deletion-challenge`,
+        `/api/users/${other}/deletion-challenge`,
         id,
       );
       expect(foreign.statusCode).toBe(403);
@@ -336,7 +341,7 @@ describe('User deletion (e2e)', () => {
         [unique('nodelete')],
       );
       const id = await createUser('no-delete', { roles: [noDelete[0].id] });
-      const res = await send('POST', `/users/${id}/deletion-challenge`, id);
+      const res = await send('POST', `/api/users/${id}/deletion-challenge`, id);
       expect(res.statusCode).toBe(403);
       await app.db.query('DELETE FROM user_roles WHERE role_id = $1', [
         noDelete[0].id,
@@ -347,9 +352,14 @@ describe('User deletion (e2e)', () => {
     it('enforces the 60 s resend pause (429)', async () => {
       const id = await createUser('pause');
       expect(
-        (await send('POST', `/users/${id}/deletion-challenge`, id)).statusCode,
+        (await send('POST', `/api/users/${id}/deletion-challenge`, id))
+          .statusCode,
       ).toBe(202);
-      const again = await send('POST', `/users/${id}/deletion-challenge`, id);
+      const again = await send(
+        'POST',
+        `/api/users/${id}/deletion-challenge`,
+        id,
+      );
       expect(again.statusCode).toBe(429);
       expect(again.json().retryAfterSeconds).toBeGreaterThan(0);
       expect(mail.sendDeletionOtp).toHaveBeenCalledTimes(1);
@@ -367,7 +377,7 @@ describe('User deletion (e2e)', () => {
         );
         const resend = await send(
           'POST',
-          `/users/${id}/deletion-challenge/resend`,
+          `/api/users/${id}/deletion-challenge/resend`,
           id,
           { body: { challengeId: first.challengeId } },
         );
@@ -378,7 +388,7 @@ describe('User deletion (e2e)', () => {
         );
         const third = await send(
           'POST',
-          `/users/${id}/deletion-challenge/resend`,
+          `/api/users/${id}/deletion-challenge/resend`,
           id,
           { body: { challengeId: first.challengeId } },
         );
@@ -391,7 +401,7 @@ describe('User deletion (e2e)', () => {
     it('answers 503 with no secret when SMTP fails, and the challenge can be resent', async () => {
       const id = await createUser('smtp');
       mail.sendDeletionOtp.mockRejectedValueOnce(new Error('smtp down'));
-      const res = await send('POST', `/users/${id}/deletion-challenge`, id);
+      const res = await send('POST', `/api/users/${id}/deletion-challenge`, id);
       expect(res.statusCode).toBe(503);
       expect(res.json()).toMatchObject({
         confirmationRequired: true,
@@ -406,7 +416,7 @@ describe('User deletion (e2e)', () => {
       );
       const resend = await send(
         'POST',
-        `/users/${id}/deletion-challenge/resend`,
+        `/api/users/${id}/deletion-challenge/resend`,
         id,
         { body: { challengeId: res.json().challengeId } },
       );
@@ -426,7 +436,7 @@ describe('User deletion (e2e)', () => {
       expect(res.statusCode).toBe(202);
       expect(res.json()).toEqual({
         jobId: key,
-        statusUrl: `/users/${id}/deletion-status`,
+        statusUrl: `/api/users/${id}/deletion-status`,
         status: 'queued',
       });
       expect(res.json().statusUrl).not.toContain(key);
@@ -444,7 +454,7 @@ describe('User deletion (e2e)', () => {
       ).toBe(0);
       expect((await jobOf(id)).id).toBe(key);
       // Every token stops working at once.
-      expect((await send('GET', `/users/${id}`, id)).statusCode).toBe(401);
+      expect((await send('GET', `/api/users/${id}`, id)).statusCode).toBe(401);
     });
 
     it('requires a valid Idempotency-Key (400)', async () => {
@@ -596,17 +606,17 @@ describe('User deletion (e2e)', () => {
       const admin = await createUser('admin', { roles: [adminRole] });
       const target = await createUser('target');
 
-      const res = await send('DELETE', `/users/${target}`, admin);
+      const res = await send('DELETE', `/api/users/${target}`, admin);
       expect(res.statusCode).toBe(202);
       const body = res.json();
       expect(body.jobId).toMatch(/^[0-9a-f]{32}$/);
-      expect(body.statusUrl).toBe(`/users/${target}/deletion-status`);
+      expect(body.statusUrl).toBe(`/api/users/${target}/deletion-status`);
       expect((await row(target)).status).toBe('deleting');
-      expect((await send('GET', `/users/${target}`, target)).statusCode).toBe(
-        401,
-      );
+      expect(
+        (await send('GET', `/api/users/${target}`, target)).statusCode,
+      ).toBe(401);
 
-      const again = await send('DELETE', `/users/${target}`, admin);
+      const again = await send('DELETE', `/api/users/${target}`, admin);
       expect(again.statusCode).toBe(202);
       expect(again.json().jobId).toBe(body.jobId);
     });
@@ -615,8 +625,8 @@ describe('User deletion (e2e)', () => {
       const admin = await createUser('race-admin', { roles: [adminRole] });
       const target = await createUser('race-target');
       const [a, b] = await Promise.all([
-        send('DELETE', `/users/${target}`, admin),
-        send('DELETE', `/users/${target}`, admin),
+        send('DELETE', `/api/users/${target}`, admin),
+        send('DELETE', `/api/users/${target}`, admin),
       ]);
       expect([a.statusCode, b.statusCode]).toEqual([202, 202]);
       expect(a.json().jobId).toBe(b.json().jobId);
@@ -632,7 +642,7 @@ describe('User deletion (e2e)', () => {
 
     it('refuses the own id with self_confirmation_required (403)', async () => {
       const admin = await createUser('self-admin', { roles: [adminRole] });
-      const res = await send('DELETE', `/users/${admin}`, admin);
+      const res = await send('DELETE', `/api/users/${admin}`, admin);
       expect(res.statusCode).toBe(403);
       expect(res.json().code).toBe('self_confirmation_required');
       expect((await row(admin)).status).toBe('active');
@@ -641,26 +651,27 @@ describe('User deletion (e2e)', () => {
     it('needs users@delete_any before the target is looked up', async () => {
       const plain = await createUser('plain');
       const target = await createUser('plain-target');
-      expect((await send('DELETE', `/users/${target}`, plain)).statusCode).toBe(
-        403,
-      );
+      expect(
+        (await send('DELETE', `/api/users/${target}`, plain)).statusCode,
+      ).toBe(403);
       // A missing user is also 403 for a caller without the permission.
       expect(
-        (await send('DELETE', `/users/${MISSING_UUID}`, plain)).statusCode,
+        (await send('DELETE', `/api/users/${MISSING_UUID}`, plain)).statusCode,
       ).toBe(403);
       expect((await row(target)).status).toBe('active');
       expect(
-        (await send('DELETE', `/users/${target}`, undefined)).statusCode,
+        (await send('DELETE', `/api/users/${target}`, undefined)).statusCode,
       ).toBe(401);
     });
 
     it('answers 404 for an unknown user and 400 for a malformed id', async () => {
       const admin = await createUser('admin-404', { roles: [adminRole] });
       expect(
-        (await send('DELETE', `/users/${MISSING_UUID}`, admin)).statusCode,
+        (await send('DELETE', `/api/users/${MISSING_UUID}`, admin)).statusCode,
       ).toBe(404);
       expect(
-        (await send('DELETE', `/users/${'x'.repeat(129)}`, admin)).statusCode,
+        (await send('DELETE', `/api/users/${'x'.repeat(129)}`, admin))
+          .statusCode,
       ).toBe(400);
     });
 
@@ -676,7 +687,7 @@ describe('User deletion (e2e)', () => {
         [pending, 'h'.repeat(64)],
       );
 
-      const res = await send('DELETE', `/users/${pending}`, admin);
+      const res = await send('DELETE', `/api/users/${pending}`, admin);
       expect(res.statusCode).toBe(202);
       expect(res.json().jobId).toMatch(/^[0-9a-f]{32}$/);
       expect((await row(pending)).status).toBe('deleting');
@@ -698,7 +709,7 @@ describe('User deletion (e2e)', () => {
     it('answers 503 for a deleted user without a job (inconsistent state)', async () => {
       const admin = await createUser('gone-admin', { roles: [adminRole] });
       const gone = await createUser('gone', { status: 'deleted' });
-      const res = await send('DELETE', `/users/${gone}`, admin);
+      const res = await send('DELETE', `/api/users/${gone}`, admin);
       expect(res.statusCode).toBe(503);
       expect(res.json().code).toBe('service_unavailable');
       expect((await row(gone)).status).toBe('deleted');
@@ -723,7 +734,7 @@ describe('User deletion (e2e)', () => {
         );
       }
       try {
-        const res = await send('DELETE', `/users/${holder}`, actor);
+        const res = await send('DELETE', `/api/users/${holder}`, actor);
         expect(res.statusCode).toBe(409);
         expect(res.json().code).toBe('last_access_manager');
         expect((await row(holder)).status).toBe('active');
@@ -741,7 +752,7 @@ describe('User deletion (e2e)', () => {
       const admin = await createUser('cancel-admin', { roles: [adminRole] });
       const target = await createUser('cancel-target');
       await challenge(target);
-      await send('DELETE', `/users/${target}`, admin);
+      await send('DELETE', `/api/users/${target}`, admin);
       const open = await app.db.query(
         `SELECT 1 FROM deletion_challenges WHERE user_id = $1 AND consumed_at IS NULL`,
         [target],
@@ -787,21 +798,25 @@ describe('User deletion (e2e)', () => {
       const admin = await createUser('status-admin', { roles: [adminRole] });
       const plain = await createUser('status-plain');
       const target = await createUser('status-target');
-      await send('DELETE', `/users/${target}`, admin);
+      await send('DELETE', `/api/users/${target}`, admin);
 
-      const ok = await send('GET', `/users/${target}/deletion-status`, admin);
+      const ok = await send(
+        'GET',
+        `/api/users/${target}/deletion-status`,
+        admin,
+      );
       expect(ok.statusCode).toBe(200);
       expect(ok.json()).toEqual({ status: 'queued' });
       expect(
-        (await send('GET', `/users/${target}/deletion-status`, plain))
+        (await send('GET', `/api/users/${target}/deletion-status`, plain))
           .statusCode,
       ).toBe(403);
       expect(
-        (await send('GET', `/users/${target}/deletion-status`, undefined))
+        (await send('GET', `/api/users/${target}/deletion-status`, undefined))
           .statusCode,
       ).toBe(401);
       expect(
-        (await send('GET', `/users/${MISSING_UUID}/deletion-status`, admin))
+        (await send('GET', `/api/users/${MISSING_UUID}/deletion-status`, admin))
           .statusCode,
       ).toBe(404);
     });
@@ -888,7 +903,7 @@ describe('User deletion (e2e)', () => {
       expect(new Set(rows.map((r: { email: string }) => r.email)).size).toBe(2);
 
       // The address can be registered again.
-      const res = await send('POST', '/auth/register', undefined, {
+      const res = await send('POST', '/api/auth/register', undefined, {
         body: { email: emailA, password: PASSWORD },
       });
       expect(res.statusCode).toBeLessThan(300);
@@ -953,7 +968,7 @@ describe('User deletion (e2e)', () => {
       });
 
       spy.mockRestore();
-      const requeue = await send('DELETE', `/users/${id}`, admin);
+      const requeue = await send('DELETE', `/api/users/${id}`, admin);
       expect(requeue.statusCode).toBe(202);
       expect(requeue.json()).toMatchObject({ jobId: key, status: 'queued' });
       expect(

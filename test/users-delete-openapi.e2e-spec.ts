@@ -1,3 +1,4 @@
+import { applyGlobalPrefix } from '@/core/http/http-setup';
 import {
   FastifyAdapter,
   NestFastifyApplication,
@@ -9,6 +10,7 @@ import {
   StorageDriver,
 } from 'typeorm-transactional';
 
+import { buildSwaggerServers } from '../src/core/http/swagger-servers';
 import { AppModule } from '../src/core/app/app.module';
 
 interface Operation {
@@ -21,6 +23,7 @@ describe('Account deletion OpenAPI document (e2e)', () => {
   let app: NestFastifyApplication;
   let paths: Record<string, Record<string, Operation>>;
   let schemas: Record<string, unknown>;
+  let servers: { url: string; description?: string }[];
 
   beforeAll(async () => {
     initializeTransactionalContext({ storageDriver: StorageDriver.AUTO });
@@ -30,11 +33,17 @@ describe('Account deletion OpenAPI document (e2e)', () => {
     app = moduleRef.createNestApplication<NestFastifyApplication>(
       new FastifyAdapter(),
     );
+    applyGlobalPrefix(app);
     await app.init();
-    const document = SwaggerModule.createDocument(
-      app,
-      new DocumentBuilder().setTitle('test').build(),
-    );
+    const builder = new DocumentBuilder().setTitle('test');
+    for (const { url, description } of buildSwaggerServers({
+      port: 3007,
+      apiPublicUrl: 'https://api.example.com/api',
+    })) {
+      builder.addServer(url, description);
+    }
+    const document = SwaggerModule.createDocument(app, builder.build());
+    servers = document.servers ?? [];
     paths = document.paths as typeof paths;
     schemas = (document.components?.schemas ?? {}) as typeof schemas;
   });
@@ -43,7 +52,19 @@ describe('Account deletion OpenAPI document (e2e)', () => {
     await app.close();
   });
 
-  const USER = '/users/{userId}';
+  const USER = '/api/users/{userId}';
+
+  it('lists root-origin servers, so paths keep their /api prefix once', () => {
+    expect(servers.map((s) => s.url)).toEqual([
+      'http://localhost:3007',
+      'https://api.example.com',
+    ]);
+    // Only the health probes are served outside the prefix.
+    const unprefixed = Object.keys(paths).filter(
+      (p) => !p.startsWith('/api/') && !p.startsWith('/health'),
+    );
+    expect(unprefixed).toEqual([]);
+  });
 
   it.each([
     ['post', `${USER}/deletion-challenge`, ['202', '401', '403', '429', '503']],

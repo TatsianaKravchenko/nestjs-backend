@@ -107,6 +107,19 @@ export const configValidationSchema = Joi.object<Config>({
       then: Joi.string().uri({ scheme: ['https'] }),
     })
     .optional(),
+  /** Optional extra Swagger UI servers (root origins, no /api suffix). */
+  SWAGGER_DEV_URL: Joi.string()
+    .uri({ scheme: ['http', 'https'] })
+    .allow('')
+    .optional(),
+  SWAGGER_STAGING_URL: Joi.string()
+    .uri({ scheme: ['http', 'https'] })
+    .allow('')
+    .optional(),
+  SWAGGER_PRODUCTION_URL: Joi.string()
+    .uri({ scheme: ['https'] })
+    .allow('')
+    .optional(),
   PROFILE_READ_WINDOW_MS: Joi.number().optional().default(60000),
   PROFILE_READ_OWN_LIMIT: Joi.number().optional().default(120),
   PROFILE_READ_FOREIGN_LIMIT: Joi.number().optional().default(60),

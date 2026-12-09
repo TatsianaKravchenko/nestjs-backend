@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-argument */
 import { Logger, ValidationPipe } from '@nestjs/common';
+import { applyGlobalPrefix } from '@/core/http/http-setup';
 import {
   FastifyAdapter,
   NestFastifyApplication,
@@ -67,6 +68,7 @@ async function createApp(storageDir: string): Promise<TestApp> {
   const app = moduleRef.createNestApplication<NestFastifyApplication>(
     new FastifyAdapter({ routerOptions: { maxParamLength: 256 } }), // same as main.ts
   ) as TestApp;
+  applyGlobalPrefix(app);
   app.useGlobalPipes(new ValidationPipe({ whitelist: true }));
   app.useGlobalFilters(new ProblemDetailsExceptionFilter());
   await app.init();
@@ -214,7 +216,7 @@ describe('User profile read (e2e)', () => {
 
   describe('GET /users/:userId', () => {
     it('200: reader sees own profile; body has exactly the documented fields', async () => {
-      const res = await call(`/users/${reader}`, reader);
+      const res = await call(`/api/users/${reader}`, reader);
 
       expect(res.statusCode).toBe(200);
       const body = res.json();
@@ -239,7 +241,7 @@ describe('User profile read (e2e)', () => {
     });
 
     it('200: admin reads a foreign profile in the same shape, with a photo url', async () => {
-      const res = await call(`/users/${target}`, admin);
+      const res = await call(`/api/users/${target}`, admin);
 
       expect(res.statusCode).toBe(200);
       const body = res.json();
@@ -260,7 +262,7 @@ describe('User profile read (e2e)', () => {
     });
 
     it('never leaks internal fields', async () => {
-      const res = await call(`/users/${target}`, admin);
+      const res = await call(`/api/users/${target}`, admin);
 
       expect(res.body).not.toContain(SECRET_HASH);
       expect(res.body).not.toContain(PHOTO_KEY);
@@ -270,7 +272,7 @@ describe('User profile read (e2e)', () => {
     });
 
     it('null display name and photo url for a user without them', async () => {
-      const res = await call(`/users/${targetNoPhoto}`, admin);
+      const res = await call(`/api/users/${targetNoPhoto}`, admin);
 
       expect(res.json()).toMatchObject({ displayName: null, photoUrl: null });
     });
@@ -283,7 +285,7 @@ describe('User profile read (e2e)', () => {
           photoKey: PHOTO_KEY,
         });
 
-        const res = await call(`/users/${id}`, admin);
+        const res = await call(`/api/users/${id}`, admin);
 
         expect(res.statusCode).toBe(200);
         expect(res.json().status).toBe(status);
@@ -296,25 +298,30 @@ describe('User profile read (e2e)', () => {
     describe('check order', () => {
       it('400 for a malformed id, before authentication', async () => {
         for (const bad of ['a b', 'x'.repeat(129), 'a.b', 'a%20b', 'юзер']) {
-          const res = await call(`/users/${encodeURIComponent(bad)}`);
+          const res = await call(`/api/users/${encodeURIComponent(bad)}`);
           expect([bad, res.statusCode]).toEqual([bad, 400]);
         }
-        const withToken = await call('/users/a.b', admin);
+        const withToken = await call('/api/users/a.b', admin);
         expect(withToken.statusCode).toBe(400);
       });
 
       it('401 without a token, with garbage, or for a tampered token', async () => {
-        expect((await call(`/users/${target}`)).statusCode).toBe(401);
+        expect((await call(`/api/users/${target}`)).statusCode).toBe(401);
         expect(
-          (await call(`/users/${target}`, undefined, 'access_token=nope'))
+          (await call(`/api/users/${target}`, undefined, 'access_token=nope'))
             .statusCode,
         ).toBe(401);
         const { access } = await app
           .get(TokenService, { strict: false })
           .issuePair(admin);
         expect(
-          (await call(`/users/${target}`, undefined, `access_token=${access}x`))
-            .statusCode,
+          (
+            await call(
+              `/api/users/${target}`,
+              undefined,
+              `access_token=${access}x`,
+            )
+          ).statusCode,
         ).toBe(401);
       });
 
@@ -324,7 +331,7 @@ describe('User profile read (e2e)', () => {
           .issuePair(admin);
 
         const res = await call(
-          `/users/${target}`,
+          `/api/users/${target}`,
           undefined,
           `access_token=${refresh}`,
         );
@@ -345,7 +352,7 @@ describe('User profile read (e2e)', () => {
             'authorize',
           );
 
-          const res = await call(`/users/${target}`, actor);
+          const res = await call(`/api/users/${target}`, actor);
 
           expect(res.statusCode).toBe(401);
           expect(res.json()).toMatchObject({ code: 'invalid_session' });
@@ -354,28 +361,28 @@ describe('User profile read (e2e)', () => {
       );
 
       it('401 for a valid token of a user that does not exist', async () => {
-        const res = await call(`/users/${target}`, MISSING_UUID);
+        const res = await call(`/api/users/${target}`, MISSING_UUID);
 
         expect(res.statusCode).toBe(401);
       });
 
       it('403 without users@read, for own, foreign and unknown ids alike', async () => {
         for (const id of [noPerms, target, MISSING_UUID]) {
-          const res = await call(`/users/${id}`, noPerms);
+          const res = await call(`/api/users/${id}`, noPerms);
           expect([id, res.statusCode]).toEqual([id, 403]);
           expect(res.json()).toMatchObject({ code: 'permission_denied' });
         }
       });
 
       it('403 without users@read even when users@read_any is held', async () => {
-        const res = await call(`/users/${target}`, readAnyOnly);
+        const res = await call(`/api/users/${target}`, readAnyOnly);
 
         expect(res.statusCode).toBe(403);
       });
 
       it('403 for a foreign id without read_any, whether or not it exists', async () => {
-        const existing = await call(`/users/${target}`, reader);
-        const missing = await call(`/users/${MISSING_UUID}`, reader);
+        const existing = await call(`/api/users/${target}`, reader);
+        const missing = await call(`/api/users/${MISSING_UUID}`, reader);
 
         expect(existing.statusCode).toBe(403);
         expect(missing.statusCode).toBe(403);
@@ -385,32 +392,32 @@ describe('User profile read (e2e)', () => {
       it('queries the target only after every permission passed', async () => {
         const findProfile = jest.spyOn(app.get(UsersService), 'findProfile');
 
-        await call(`/users/${target}`, noPerms); // no users@read
-        await call(`/users/${target}`, reader); // no users@read_any
-        await call(`/users/a.b`, admin); // malformed
-        await call(`/users/${target}`); // no session
+        await call(`/api/users/${target}`, noPerms); // no users@read
+        await call(`/api/users/${target}`, reader); // no users@read_any
+        await call(`/api/users/a.b`, admin); // malformed
+        await call(`/api/users/${target}`); // no session
         expect(findProfile).not.toHaveBeenCalled();
 
-        await call(`/users/${target}`, admin);
+        await call(`/api/users/${target}`, admin);
         expect(findProfile).toHaveBeenCalledTimes(1);
       });
 
       it('404 for a missing target, only for callers allowed to look', async () => {
-        const res = await call(`/users/${MISSING_UUID}`, admin);
+        const res = await call(`/api/users/${MISSING_UUID}`, admin);
 
         expect(res.statusCode).toBe(404);
         expect(res.json()).toMatchObject({ code: 'not_found' });
       });
 
       it('404 (not 403) for an unknown id of the legal format to read_any holders', async () => {
-        const res = await call('/users/some_unknown-id', admin);
+        const res = await call('/api/users/some_unknown-id', admin);
 
         expect(res.statusCode).toBe(404);
       });
 
       it('picks up a role change on the next request', async () => {
         const actor = await createUser('late-grant');
-        expect((await call(`/users/${actor}`, actor)).statusCode).toBe(403);
+        expect((await call(`/api/users/${actor}`, actor)).statusCode).toBe(403);
 
         await app.db.query(
           'INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)',
@@ -418,7 +425,7 @@ describe('User profile read (e2e)', () => {
         );
         await bump();
 
-        expect((await call(`/users/${actor}`, actor)).statusCode).toBe(200);
+        expect((await call(`/api/users/${actor}`, actor)).statusCode).toBe(200);
       });
     });
 
@@ -428,7 +435,7 @@ describe('User profile read (e2e)', () => {
           .spyOn(app.get(UsersService), 'findProfile')
           .mockRejectedValue(new Error('db down'));
 
-        const res = await call(`/users/${target}`, admin);
+        const res = await call(`/api/users/${target}`, admin);
 
         expect(res.statusCode).toBe(503);
         expect(res.body).not.toContain('db down');
@@ -439,7 +446,7 @@ describe('User profile read (e2e)', () => {
           .spyOn(app.get(PolicySnapshotService), 'authorize')
           .mockRejectedValue(authorizationUnavailable());
 
-        const res = await call(`/users/${target}`, admin);
+        const res = await call(`/api/users/${target}`, admin);
 
         expect(res.statusCode).toBe(503);
       });
@@ -449,7 +456,7 @@ describe('User profile read (e2e)', () => {
           .spyOn(app.get(UsersService), 'findAuthState')
           .mockRejectedValue(new Error('db down'));
 
-        const res = await call(`/users/${target}`, admin);
+        const res = await call(`/api/users/${target}`, admin);
 
         expect(res.statusCode).toBe(503);
       });
@@ -460,12 +467,12 @@ describe('User profile read (e2e)', () => {
         const actor = await createUser('own-limit', { roles: [readerRoleId] });
 
         for (let i = 0; i < 120; i++) {
-          const res = await call(`/users/${actor}`, actor);
+          const res = await call(`/api/users/${actor}`, actor);
           if (res.statusCode !== 200) {
             throw new Error(`request ${i} answered ${res.statusCode}`);
           }
         }
-        const blocked = await call(`/users/${actor}`, actor);
+        const blocked = await call(`/api/users/${actor}`, actor);
 
         expect(blocked.statusCode).toBe(429);
         expect(blocked.json()).toMatchObject({
@@ -473,9 +480,9 @@ describe('User profile read (e2e)', () => {
           retryAfterSeconds: expect.any(Number),
         });
         // The own photo shares the own bucket.
-        expect((await call(`/users/${actor}/photo`, actor)).statusCode).toBe(
-          429,
-        );
+        expect(
+          (await call(`/api/users/${actor}/photo`, actor)).statusCode,
+        ).toBe(429);
       });
 
       it('429 after 60 foreign reads per minute, own reads stay available', async () => {
@@ -484,14 +491,16 @@ describe('User profile read (e2e)', () => {
         });
 
         for (let i = 0; i < 60; i++) {
-          const res = await call(`/users/${target}`, actor);
+          const res = await call(`/api/users/${target}`, actor);
           if (res.statusCode !== 200) {
             throw new Error(`request ${i} answered ${res.statusCode}`);
           }
         }
 
-        expect((await call(`/users/${target}`, actor)).statusCode).toBe(429);
-        expect((await call(`/users/${actor}`, actor)).statusCode).toBe(200);
+        expect((await call(`/api/users/${target}`, actor)).statusCode).toBe(
+          429,
+        );
+        expect((await call(`/api/users/${actor}`, actor)).statusCode).toBe(200);
       });
     });
 
@@ -510,10 +519,10 @@ describe('User profile read (e2e)', () => {
           [target],
         );
 
-        await call(`/users/${target}`, admin);
-        await call(`/users/${target}/photo`, admin);
-        await call(`/users/${target}`, reader); // denied
-        await call(`/users/${MISSING_UUID}`, admin); // 404
+        await call(`/api/users/${target}`, admin);
+        await call(`/api/users/${target}/photo`, admin);
+        await call(`/api/users/${target}`, reader); // denied
+        await call(`/api/users/${MISSING_UUID}`, admin); // 404
 
         const logged = lines.join('\n');
         expect(logged).toContain('users.read');
@@ -539,7 +548,7 @@ describe('User profile read (e2e)', () => {
 
   describe('GET /users/:userId/photo', () => {
     it('200 streams the WebP bytes with hardened headers', async () => {
-      const res = await call(`/users/${target}/photo`, admin);
+      const res = await call(`/api/users/${target}/photo`, admin);
 
       expect(res.statusCode).toBe(200);
       expect(res.headers['content-type']).toBe('image/webp');
@@ -555,29 +564,29 @@ describe('User profile read (e2e)', () => {
         roles: [readerRoleId],
       });
 
-      const res = await call(`/users/${owner}/photo`, owner);
+      const res = await call(`/api/users/${owner}/photo`, owner);
 
       expect(res.statusCode).toBe(200);
       expect(res.body).toBe(PHOTO_BYTES);
     });
 
     it('repeats the same checks as the profile', async () => {
-      expect((await call('/users/a.b/photo')).statusCode).toBe(400);
-      expect((await call(`/users/${target}/photo`)).statusCode).toBe(401);
-      expect((await call(`/users/${target}/photo`, noPerms)).statusCode).toBe(
-        403,
-      );
-      expect((await call(`/users/${target}/photo`, reader)).statusCode).toBe(
-        403,
-      );
+      expect((await call('/api/users/a.b/photo')).statusCode).toBe(400);
+      expect((await call(`/api/users/${target}/photo`)).statusCode).toBe(401);
       expect(
-        (await call(`/users/${target}/photo`, readAnyOnly)).statusCode,
+        (await call(`/api/users/${target}/photo`, noPerms)).statusCode,
       ).toBe(403);
       expect(
-        (await call(`/users/${MISSING_UUID}/photo`, reader)).statusCode,
+        (await call(`/api/users/${target}/photo`, reader)).statusCode,
       ).toBe(403);
       expect(
-        (await call(`/users/${MISSING_UUID}/photo`, admin)).statusCode,
+        (await call(`/api/users/${target}/photo`, readAnyOnly)).statusCode,
+      ).toBe(403);
+      expect(
+        (await call(`/api/users/${MISSING_UUID}/photo`, reader)).statusCode,
+      ).toBe(403);
+      expect(
+        (await call(`/api/users/${MISSING_UUID}/photo`, admin)).statusCode,
       ).toBe(404);
     });
 
@@ -587,13 +596,13 @@ describe('User profile read (e2e)', () => {
         roles: [readAnyRoleId],
       });
 
-      expect((await call(`/users/${target}/photo`, actor)).statusCode).toBe(
+      expect((await call(`/api/users/${target}/photo`, actor)).statusCode).toBe(
         401,
       );
     });
 
     it('404 for a user without a photo', async () => {
-      const res = await call(`/users/${targetNoPhoto}/photo`, admin);
+      const res = await call(`/api/users/${targetNoPhoto}/photo`, admin);
 
       expect(res.statusCode).toBe(404);
     });
@@ -607,7 +616,7 @@ describe('User profile read (e2e)', () => {
         });
         const read = jest.spyOn(app.get(PHOTO_STORAGE), 'read');
 
-        const res = await call(`/users/${id}/photo`, admin);
+        const res = await call(`/api/users/${id}/photo`, admin);
 
         expect(res.statusCode).toBe(404);
         expect(read).not.toHaveBeenCalled();
@@ -622,7 +631,9 @@ describe('User profile read (e2e)', () => {
           photoKey: PHOTO_KEY,
         });
 
-        expect((await call(`/users/${id}/photo`, admin)).statusCode).toBe(200);
+        expect((await call(`/api/users/${id}/photo`, admin)).statusCode).toBe(
+          200,
+        );
       },
     );
 
@@ -631,7 +642,7 @@ describe('User profile read (e2e)', () => {
         photoKey: 'no-such-object.webp',
       });
 
-      const res = await call(`/users/${id}/photo`, admin);
+      const res = await call(`/api/users/${id}/photo`, admin);
 
       expect(res.statusCode).toBe(503);
       expect(res.body).not.toContain('no-such-object');
@@ -642,7 +653,7 @@ describe('User profile read (e2e)', () => {
         .spyOn(app.get(PHOTO_STORAGE), 'read')
         .mockResolvedValue({ status: 'unavailable' });
 
-      const res = await call(`/users/${target}/photo`, admin);
+      const res = await call(`/api/users/${target}/photo`, admin);
 
       expect(res.statusCode).toBe(503);
     });
@@ -652,7 +663,7 @@ describe('User profile read (e2e)', () => {
         .spyOn(app.get(UsersService), 'findPhotoRef')
         .mockRejectedValue(new Error('db down'));
 
-      expect((await call(`/users/${target}/photo`, admin)).statusCode).toBe(
+      expect((await call(`/api/users/${target}/photo`, admin)).statusCode).toBe(
         503,
       );
     });

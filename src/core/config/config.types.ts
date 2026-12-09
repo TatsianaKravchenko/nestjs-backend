@@ -58,6 +58,9 @@ export interface Config {
    * User profile options
    */
   API_PUBLIC_URL?: string;
+  SWAGGER_DEV_URL?: string;
+  SWAGGER_STAGING_URL?: string;
+  SWAGGER_PRODUCTION_URL?: string;
   PROFILE_READ_WINDOW_MS?: number;
   PROFILE_READ_OWN_LIMIT?: number;
   PROFILE_READ_FOREIGN_LIMIT?: number;
