@@ -16,6 +16,8 @@ import { UsersService } from '@/modules/users/users.service';
 import { AuthAuditService, RequestContext } from './auth-audit.service';
 import {
   CHALLENGE_TTL_SECONDS,
+  LOGIN_OTP_FAILURE_BUDGET,
+  LOGIN_OTP_FAILURE_WINDOW_SECONDS,
   MAX_OTP_ATTEMPTS,
   RESEND_AFTER_SECONDS,
 } from '../constants/auth.constants';
@@ -65,6 +67,7 @@ export type LoginResult =
 type ChallengeOutcome =
   | { kind: 'created'; attempt: LoginAttempt }
   | { kind: 'throttled'; retryAfter: number }
+  | { kind: 'locked' }
   | { kind: 'inactive' };
 
 type ConfirmOutcome =
@@ -275,6 +278,12 @@ export class LoginService {
             return { kind: 'inactive' };
           }
 
+          // A new challenge must not reset the failure count: wrong codes are
+          // budgeted per user across all challenges inside the window.
+          if (await this.failureBudgetSpent(manager, user.id)) {
+            return { kind: 'locked' };
+          }
+
           const previous = await manager.findOne(LoginAttempt, {
             where: { userId: user.id, consumedAt: IsNull() },
             lock: LOCK,
@@ -310,6 +319,13 @@ export class LoginService {
         requestId: ctx.requestId,
       });
       throw invalidCredentials();
+    }
+    if (outcome.kind === 'locked') {
+      this.audit.warn('login.challenge.locked', {
+        userId: user.id,
+        requestId: ctx.requestId,
+      });
+      throw rateLimitExceeded();
     }
     if (outcome.kind === 'throttled') {
       this.audit.warn('login.challenge.throttled', {
@@ -458,12 +474,33 @@ export class LoginService {
     const secret = this.generateSecret(attempt.method);
     attempt.secretHash = this.hashSecret(attempt.id, secret);
     attempt.lastSentAt = new Date();
-    attempt.attempts = 0;
+    // `attempts` is deliberately kept: failures carry over every resend.
     await manager.save(attempt);
     return { kind: 'sent', attempt, email: user.email, secret };
   }
 
   /* --------------------------------- helpers ---------------------------------- */
+
+  /**
+   * Wrong OTP codes of the user summed over every challenge touched inside the
+   * window. `attempts` never resets, so this is a persistent (multi-instance
+   * safe) budget. Runs under the user row lock taken by the caller.
+   */
+  private async failureBudgetSpent(
+    manager: EntityManager,
+    userId: string,
+  ): Promise<boolean> {
+    const since = new Date(
+      Date.now() - LOGIN_OTP_FAILURE_WINDOW_SECONDS * 1000,
+    );
+    const row = await manager
+      .createQueryBuilder(LoginAttempt, 'a')
+      .select('COALESCE(SUM(a.attempts), 0)', 'total')
+      .where('a.userId = :userId', { userId })
+      .andWhere('a.updatedAt > :since', { since })
+      .getRawOne<{ total: string }>();
+    return Number(row?.total ?? 0) >= LOGIN_OTP_FAILURE_BUDGET;
+  }
 
   /** Sends the secret by email. The secret never reaches a log or a response. */
   private async deliver(

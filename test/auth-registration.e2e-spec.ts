@@ -337,6 +337,78 @@ describe('Auth registration (e2e)', () => {
       expect(typeof first).toBe('string');
     });
 
+    it('does not reopen an exhausted attempt through resend', async () => {
+      const { email, body } = await registerPending();
+      for (let i = 0; i < 5; i++) {
+        await post(ctx.app, '/auth/register/confirm', {
+          attemptId: body.attemptId,
+          code: wrong(lastCode(email)),
+        });
+      }
+      await ctx.app.db.query(
+        `UPDATE registration_attempts SET last_sent_at = now() - interval '61 seconds' WHERE id = $1`,
+        [body.attemptId],
+      );
+      const sentBefore = ctx.sent.filter((m) => m.email === email).length;
+
+      const resend = await post(ctx.app, '/auth/register/resend', { email });
+      const verify = await post(ctx.app, '/auth/register/confirm', {
+        attemptId: body.attemptId,
+        code: lastCode(email),
+      });
+      const [row] = await ctx.app.db.query(
+        'SELECT failed_attempts, consumed_at FROM registration_attempts WHERE id = $1',
+        [body.attemptId],
+      );
+
+      expect(resend.statusCode).toBe(429);
+      expect(verify.statusCode).toBe(400);
+      expect(ctx.sent.filter((m) => m.email === email)).toHaveLength(
+        sentBefore,
+      );
+      expect(row.failed_attempts).toBe(5);
+      expect(row.consumed_at).not.toBeNull();
+
+      // The pending email stays reserved: registering again cannot mint a fresh budget.
+      const again = await post(ctx.app, '/auth/register', {
+        email,
+        password: PASSWORD,
+      });
+      expect(again.statusCode).toBe(409);
+    });
+
+    it('carries failed attempts over a resend of an open attempt', async () => {
+      const { email, body } = await registerPending();
+      for (let i = 0; i < 3; i++) {
+        await post(ctx.app, '/auth/register/confirm', {
+          attemptId: body.attemptId,
+          code: wrong(lastCode(email)),
+        });
+      }
+      await ctx.app.db.query(
+        `UPDATE registration_attempts SET last_sent_at = now() - interval '61 seconds' WHERE id = $1`,
+        [body.attemptId],
+      );
+      const resend = await post(ctx.app, '/auth/register/resend', { email });
+      expect(resend.statusCode).toBe(202);
+
+      const [row] = await ctx.app.db.query(
+        'SELECT failed_attempts FROM registration_attempts WHERE id = $1',
+        [body.attemptId],
+      );
+      expect(row.failed_attempts).toBe(3);
+
+      const statuses: number[] = [];
+      for (let i = 0; i < 2; i++) {
+        const res = await post(ctx.app, '/auth/register/confirm', {
+          attemptId: body.attemptId,
+          code: wrong(lastCode(email)),
+        });
+        statuses.push(res.statusCode);
+      }
+      expect(statuses).toEqual([400, 429]);
+    });
+
     it('rejects resend for unknown emails (400)', async () => {
       const res = await post(ctx.app, '/auth/register/resend', {
         email: uniqueEmail(),

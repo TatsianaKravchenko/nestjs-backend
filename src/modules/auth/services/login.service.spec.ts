@@ -70,6 +70,24 @@ function build(settings: Record<string, string> = {}) {
         return Promise.resolve(null);
       },
     ),
+    // Stands in for the SUM(attempts) budget query: totals every stored attempt.
+    createQueryBuilder: jest.fn(() => {
+      const qb = {
+        select: () => qb,
+        where: () => qb,
+        andWhere: () => qb,
+        getRawOne: () =>
+          Promise.resolve({
+            total: String(
+              [...attempts.values()].reduce(
+                (s, a) => s + Number(a.attempts ?? 0),
+                0,
+              ),
+            ),
+          }),
+      };
+      return qb;
+    }),
   };
   const dataSource = {
     transaction: jest.fn(
@@ -376,6 +394,39 @@ describe('LoginService.login', () => {
       await expect(
         h.service.confirm({ attemptId, code }, ctx),
       ).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it('refuses a new challenge once the cumulative failure budget is spent', async () => {
+      const { h, attempt } = await otpLogin();
+      attempt.lastSentAt = ago(61);
+      attempt.attempts = 4;
+      attempt.consumedAt = new Date();
+      attempt.consumedReason = LoginAttemptConsumedReason.REPLACED;
+      h.attempts.set('older', {
+        ...attempt,
+        id: 'older',
+        attempts: 6,
+      });
+      h.mail.sendLoginOtp.mockClear();
+      const before = h.attempts.size;
+
+      const error = await failure(h.service.login(credentials(), ctx));
+
+      expect(statusOf(error)).toBe(429);
+      expect(h.mail.sendLoginOtp).not.toHaveBeenCalled();
+      expect(h.attempts.size).toBe(before);
+    });
+
+    it('still allows a new challenge while the budget has room', async () => {
+      const { h, attempt } = await otpLogin();
+      attempt.lastSentAt = ago(61);
+      attempt.attempts = 5;
+      attempt.consumedAt = new Date();
+      attempt.consumedReason = LoginAttemptConsumedReason.ATTEMPTS_EXHAUSTED;
+
+      const result = await h.service.login(credentials(), ctx);
+
+      expect(result).toMatchObject({ kind: 'challenge' });
     });
 
     it('answers 401 without email when the user became inactive during the attempt', async () => {
@@ -699,7 +750,7 @@ describe('LoginService.resend', () => {
     expect(attempt.secretHash).toBe(before);
   });
 
-  it('after the pause replaces the secret, resets the counter and invalidates the old code', async () => {
+  it('after the pause replaces the secret, keeps the failure counter and invalidates the old code', async () => {
     const { h, attemptId, code, attempt } = await otpLogin();
     attempt.lastSentAt = ago(61);
     attempt.attempts = 3;
@@ -716,7 +767,7 @@ describe('LoginService.resend', () => {
     });
     expect(result).not.toHaveProperty('confirmationRequired');
     expect(attempt.secretHash).not.toBe(oldHash);
-    expect(attempt.attempts).toBe(0);
+    expect(attempt.attempts).toBe(3);
     expect(Date.now() - attempt.lastSentAt.getTime()).toBeLessThan(5000);
 
     const fresh: string = h.mail.sendLoginOtp.mock.calls[0][1];
@@ -760,6 +811,22 @@ describe('LoginService.resend', () => {
     const error = await failure(h.service.resend({ attemptId }, ctx));
 
     expect(statusOf(error)).toBe(429);
+  });
+
+  it('never reopens an exhausted attempt or resets its counter', async () => {
+    const { h, attemptId, attempt } = await otpLogin();
+    attempt.lastSentAt = ago(61);
+    attempt.attempts = 5;
+    attempt.consumedAt = new Date();
+    attempt.consumedReason = LoginAttemptConsumedReason.ATTEMPTS_EXHAUSTED;
+    h.mail.sendLoginOtp.mockClear();
+
+    const error = await failure(h.service.resend({ attemptId }, ctx));
+
+    expect(statusOf(error)).toBe(429);
+    expect(attempt.attempts).toBe(5);
+    expect(attempt.consumedAt).not.toBeNull();
+    expect(h.mail.sendLoginOtp).not.toHaveBeenCalled();
   });
 
   it.each([

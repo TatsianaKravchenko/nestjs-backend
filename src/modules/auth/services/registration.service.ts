@@ -7,7 +7,13 @@ import {
   randomUUID,
   timingSafeEqual,
 } from 'crypto';
-import { DataSource, LessThanOrEqual, Repository } from 'typeorm';
+import {
+  DataSource,
+  IsNull,
+  LessThan,
+  LessThanOrEqual,
+  Repository,
+} from 'typeorm';
 
 import { ConfigService } from '@/core/config/config.service';
 import { DefaultRoleService } from '@/modules/rbac/default-role.service';
@@ -224,14 +230,24 @@ export class RegistrationService {
       throw confirmationResendUnavailable();
     }
 
+    // An exhausted attempt is never reopened: the failure budget of a pending
+    // registration is spent for good and carries over every resend.
+    if (this.isExhausted(attempt)) {
+      this.logger.warn(`Resend rejected: exhausted attemptId=${attempt.id}`);
+      throw registrationAttemptsExhausted();
+    }
+
     const now = new Date();
     const secret = this.generateSecret(attempt.method);
     const expiresAt = this.expiry();
 
-    // Conditional update makes the 60s limit race-free.
+    // The conditional update makes the 60s limit and the exhaustion check
+    // race-free. failedAttempts is deliberately left untouched.
     const result = await this.attempts.update(
       {
         id: attempt.id,
+        consumedAt: IsNull(),
+        failedAttempts: LessThan(MAX_OTP_FAILURES),
         lastSentAt: LessThanOrEqual(
           new Date(now.getTime() - RESEND_AFTER_SECONDS * 1000),
         ),
@@ -239,13 +255,18 @@ export class RegistrationService {
       {
         secretHash: this.hashSecret(attempt.method, attempt.id, secret),
         expiresAt,
-        failedAttempts: 0,
-        consumedAt: null,
         lastSentAt: now,
       },
     );
 
     if (!result.affected) {
+      const current = await this.attempts.findOne({
+        where: { id: attempt.id },
+      });
+      if (!current || this.isExhausted(current)) {
+        this.logger.warn(`Resend rejected: exhausted attemptId=${attempt.id}`);
+        throw registrationAttemptsExhausted();
+      }
       this.logger.warn(`Resend throttled attemptId=${attempt.id}`);
       throw registrationResendTooSoon(RESEND_AFTER_SECONDS);
     }
@@ -253,6 +274,12 @@ export class RegistrationService {
     await this.deliver(user.email, attempt.method, secret, attempt.id);
 
     return this.confirmationResponse(attempt);
+  }
+
+  private isExhausted(attempt: RegistrationAttempt): boolean {
+    return (
+      attempt.consumedAt != null || attempt.failedAttempts >= MAX_OTP_FAILURES
+    );
   }
 
   /** A unique-constraint race maps to the regular duplicate error. */

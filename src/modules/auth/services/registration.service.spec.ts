@@ -376,7 +376,7 @@ describe('RegistrationService.resend', () => {
     return h;
   }
 
-  it('issues a fresh code, resets the counter and returns 202 data', async () => {
+  it('issues a fresh code, keeps the failure counter and returns 202 data', async () => {
     const h = ready();
 
     const result = await h.service.resend({ email: 'a@b.co' });
@@ -387,11 +387,47 @@ describe('RegistrationService.resend', () => {
       expiresInSeconds: 600,
       resendAfterSeconds: 60,
     });
-    expect(h.attemptsRepo.update.mock.calls[0][1]).toMatchObject({
-      failedAttempts: 0,
-      consumedAt: null,
-    });
+    const patch = h.attemptsRepo.update.mock.calls[0][1];
+    expect(patch).not.toHaveProperty('failedAttempts');
+    expect(patch).not.toHaveProperty('consumedAt');
     expect(h.mail.sendRegistrationOtp.mock.calls[0][1]).toMatch(/^\d{6}$/);
+  });
+
+  it.each([
+    ['consumed', { consumedAt: new Date(), failedAttempts: 5 }],
+    ['at the failure limit', { consumedAt: null, failedAttempts: 5 }],
+  ])('never reopens an exhausted attempt (%s)', async (_name, state) => {
+    const h = ready();
+    h.attemptsRepo.findOne.mockResolvedValue({ ...pendingAttempt, ...state });
+
+    const error = await h.service
+      .resend({ email: 'a@b.co' })
+      .catch((e: unknown) => e);
+
+    expect((error as HttpException).getStatus()).toBe(429);
+    expect(h.attemptsRepo.update).not.toHaveBeenCalled();
+    expect(h.mail.sendRegistrationOtp).not.toHaveBeenCalled();
+  });
+
+  it('reports exhaustion when the guarded update loses a race with the last failure', async () => {
+    const h = ready();
+    h.attemptsRepo.update.mockResolvedValue({ affected: 0 });
+    h.attemptsRepo.findOne
+      .mockResolvedValueOnce({ ...pendingAttempt, failedAttempts: 4 })
+      .mockResolvedValueOnce({
+        ...pendingAttempt,
+        failedAttempts: 5,
+        consumedAt: new Date(),
+      });
+
+    const error = await h.service
+      .resend({ email: 'a@b.co' })
+      .catch((e: unknown) => e);
+
+    expect((error as HttpException).getStatus()).toBe(429);
+    expect(JSON.stringify((error as HttpException).getResponse())).toContain(
+      'Too many failed attempts',
+    );
   });
 
   it('returns 429 when resent within 60 seconds', async () => {

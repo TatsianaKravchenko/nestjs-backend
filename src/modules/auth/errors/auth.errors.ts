@@ -270,7 +270,7 @@ export const registrationAttemptsExhausted = (): HttpException =>
     response(
       HttpStatus.TOO_MANY_REQUESTS,
       ApiErrorCode.RateLimitExceeded,
-      'Too many failed attempts. Request a new code.',
+      'Too many failed attempts',
     ),
     HttpStatus.TOO_MANY_REQUESTS,
   );

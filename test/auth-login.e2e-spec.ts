@@ -1073,6 +1073,113 @@ describe('Auth login (e2e)', () => {
       expect(res.statusCode).toBe(429);
     });
 
+    it('does not reopen an exhausted attempt through resend', async () => {
+      const { email, body } = await startLogin();
+      for (let i = 0; i < 5; i++) {
+        await confirm({
+          attemptId: body.attemptId,
+          code: wrong(lastCode(email)),
+        });
+      }
+      await shiftSentAt(body.attemptId, 61);
+      const sentBefore = ctx.sent.filter((m) => m.email === email).length;
+
+      const resend = await post(ctx.app, '/auth/login/resend', {
+        attemptId: body.attemptId,
+      });
+      const verify = await confirm({
+        attemptId: body.attemptId,
+        code: lastCode(email),
+      });
+      const [row] = await ctx.app.db.query(
+        'SELECT attempts, consumed_at, consumed_reason FROM login_attempts WHERE id = $1',
+        [body.attemptId],
+      );
+
+      expect(resend.statusCode).toBe(429);
+      expect(verify.statusCode).toBe(429);
+      expect(verify.headers['set-cookie']).toBeUndefined();
+      expect(ctx.sent.filter((m) => m.email === email)).toHaveLength(
+        sentBefore,
+      );
+      expect(row.attempts).toBe(5);
+      expect(row.consumed_at).not.toBeNull();
+      expect(row.consumed_reason).toBe('attempts_exhausted');
+    });
+
+    it('carries failed attempts over a resend of an open attempt', async () => {
+      const { email, body } = await startLogin();
+      for (let i = 0; i < 3; i++) {
+        await confirm({
+          attemptId: body.attemptId,
+          code: wrong(lastCode(email)),
+        });
+      }
+      await shiftSentAt(body.attemptId, 61);
+      const resend = await post(ctx.app, '/auth/login/resend', {
+        attemptId: body.attemptId,
+      });
+      expect(resend.statusCode).toBe(202);
+
+      const [row] = await ctx.app.db.query(
+        'SELECT attempts FROM login_attempts WHERE id = $1',
+        [body.attemptId],
+      );
+      expect(row.attempts).toBe(3);
+
+      // Only two more wrong codes are left, not five.
+      for (let i = 0; i < 2; i++) {
+        await confirm({
+          attemptId: body.attemptId,
+          code: wrong(lastCode(email)),
+        });
+      }
+      const verify = await confirm({
+        attemptId: body.attemptId,
+        code: lastCode(email),
+      });
+      expect(verify.statusCode).toBe(429);
+    });
+
+    it('blocks new challenges once the cumulative failure budget is spent', async () => {
+      const { id, email, body } = await startLogin();
+      let attemptId: string = body.attemptId;
+
+      // Two challenges, each exhausted with five wrong codes: budget of 10.
+      for (let round = 0; round < 2; round++) {
+        for (let i = 0; i < 5; i++) {
+          await confirm({ attemptId, code: wrong(lastCode(email)) });
+        }
+        if (round === 0) {
+          const next = await login(ctx.app, email);
+          expect(next.statusCode).toBe(202);
+          attemptId = next.json().attemptId;
+        }
+      }
+      const sentBefore = ctx.sent.filter((m) => m.email === email).length;
+
+      const blocked = await login(ctx.app, email);
+      const [{ open }] = await ctx.app.db.query(
+        'SELECT count(*)::int AS open FROM login_attempts WHERE user_id = $1 AND consumed_at IS NULL',
+        [id],
+      );
+
+      expect(blocked.statusCode).toBe(429);
+      expect(blocked.headers['set-cookie']).toBeUndefined();
+      expect(ctx.sent.filter((m) => m.email === email)).toHaveLength(
+        sentBefore,
+      );
+      expect(open).toBe(0);
+
+      // The budget is a window: it frees up once the failures are old.
+      await ctx.app.db.query(
+        `UPDATE login_attempts SET updated_at = now() - interval '61 minutes' WHERE user_id = $1`,
+        [id],
+      );
+      const later = await login(ctx.app, email);
+      expect(later.statusCode).toBe(202);
+    });
+
     it('lets exactly one of two concurrent logins create an attempt', async () => {
       const { id, email } = await createUser(ctx.app);
 
