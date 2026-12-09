@@ -1,4 +1,4 @@
-import { hasDuplicateKeys } from '@/core/http/http-setup';
+import { hasDuplicateKeys } from '@/core/http/duplicate-keys';
 import { ConverterFailure } from '@/modules/transformations/services/converter';
 
 export type JsonValue =

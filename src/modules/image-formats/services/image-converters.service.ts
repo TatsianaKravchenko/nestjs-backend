@@ -1,9 +1,14 @@
-import { Injectable, OnModuleInit } from '@nestjs/common';
+import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
+import sharp from 'sharp';
 
 import { ConfigService } from '@/core/config/config.service';
 import { TransformationType } from '@/modules/transformations/entities/transformation.entity';
 import type { ConverterLimits } from '@/modules/transformations/services/converter';
 import { ConverterRegistry } from '@/modules/transformations/services/converter.registry';
+import type { TaskRunner } from '@/modules/transformations/services/worker-pool';
+
+import type { SvgResult, SvgTask } from '../utils/svg-task';
+import { SVG_WORKER_POOL } from '../utils/svg-worker-pool';
 
 import {
   IMAGE_SOURCES,
@@ -16,6 +21,8 @@ export const DEFAULT_IMAGE_MAX_INPUT_BYTES = 10 * 1024 * 1024;
 /** 4096 x 4096 RGBA is 64 MiB raw; a PNG of it is never larger. */
 export const IMAGE_MAX_OUTPUT_BYTES = 80 * 1024 * 1024;
 export const IMAGE_TIMEOUT_MS = 30_000;
+/** libvips threads; unbounded, parallel conversions starve each other and the host. */
+export const DEFAULT_SHARP_CONCURRENCY = 2;
 
 /** The published directions: png -> jpeg, jpeg -> png, svg -> png | jpeg. */
 const DIRECTIONS: Record<
@@ -33,6 +40,8 @@ export class ImageConvertersService implements OnModuleInit {
   constructor(
     private readonly registry: ConverterRegistry,
     private readonly config: ConfigService,
+    @Inject(SVG_WORKER_POOL)
+    private readonly svgRunner: TaskRunner<SvgTask, SvgResult>,
   ) {}
 
   private limit(
@@ -73,15 +82,36 @@ export class ImageConvertersService implements OnModuleInit {
     return this.maxSvgBytes;
   }
 
+  /** Time limit of one conversion (`TRANSFORM_IMAGE_TIMEOUT_MS`). */
+  get timeoutMs(): number {
+    const configured = Number(this.config.get('TRANSFORM_IMAGE_TIMEOUT_MS'));
+    return Number.isInteger(configured) && configured > 0
+      ? configured
+      : IMAGE_TIMEOUT_MS;
+  }
+
+  /** Threads of libvips (`TRANSFORM_SHARP_CONCURRENCY`). */
+  get sharpConcurrency(): number {
+    const configured = Number(this.config.get('TRANSFORM_SHARP_CONCURRENCY'));
+    return Number.isInteger(configured) && configured > 0
+      ? configured
+      : DEFAULT_SHARP_CONCURRENCY;
+  }
+
   onModuleInit(): void {
+    // Process-wide in sharp: it bounds every sharp pipeline, not only these.
+    sharp.concurrency(this.sharpConcurrency);
+    this.svgRunner.warm?.();
     for (const source of IMAGE_SOURCES) {
       const limits: ConverterLimits = {
         maxInputBytes: this.maxBytesOf(source),
         maxOutputBytes: IMAGE_MAX_OUTPUT_BYTES,
-        timeoutMs: IMAGE_TIMEOUT_MS,
+        timeoutMs: this.timeoutMs,
       };
       for (const target of DIRECTIONS[source]) {
-        this.registry.register(new ImageConverter(source, target, limits));
+        this.registry.register(
+          new ImageConverter(source, target, limits, this.svgRunner),
+        );
       }
     }
   }

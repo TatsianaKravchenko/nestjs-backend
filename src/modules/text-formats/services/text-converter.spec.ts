@@ -5,6 +5,11 @@ import { ConverterFailure } from '@/modules/transformations/services/converter';
 
 import { TEXT_FORMATS, TextConverter, type TextFormat } from './text-converter';
 
+import { inlineRunner } from '@/modules/transformations/services/worker-pool';
+
+import { runTextTask } from '../utils/text-task';
+
+const RUNNER = inlineRunner(runTextTask);
 const LIMITS = { maxInputBytes: 1024, maxOutputBytes: 1024, timeoutMs: 1000 };
 
 const SAMPLES: Record<TextFormat, string> = {
@@ -45,10 +50,12 @@ async function run(
   });
   const abort = new AbortController();
   if (options.aborted) abort.abort();
-  const converter = new TextConverter(source, target, {
-    ...LIMITS,
-    ...options.limits,
-  });
+  const converter = new TextConverter(
+    source,
+    target,
+    { ...LIMITS, ...options.limits },
+    RUNNER,
+  );
   const outcome = await converter.convert({
     input: Readable.from([Buffer.from(input)]),
     output,
@@ -183,6 +190,29 @@ describe('TextConverter: failures', () => {
     ).toBe('invalid_input');
   });
 
+  it('reports a timeout when the runner stops at the deadline', async () => {
+    const stalled = {
+      run: jest.fn((_task: unknown, options?: { deadline?: number }) =>
+        Promise.reject(
+          options?.deadline ? new ConverterFailure('timeout') : new Error('x'),
+        ),
+      ),
+    };
+    const converter = new TextConverter('csv', 'json', LIMITS, stalled);
+    const request = {
+      input: Readable.from([Buffer.from('a\n1\n')]),
+      output: new Writable({ write: (_c, _e, cb) => cb() }),
+      params: {},
+      signal: new AbortController().signal,
+    };
+    await expect(converter.convert(request)).rejects.toMatchObject({
+      code: 'timeout',
+    });
+    // The deadline handed to the runner is the direction's time limit.
+    const deadline = stalled.run.mock.calls[0][1]?.deadline as number;
+    expect(deadline - Date.now()).toBeLessThanOrEqual(LIMITS.timeoutMs);
+  });
+
   it('stops with a timeout code when aborted', async () => {
     expect(await failure(run('csv', 'json', 'a\n1\n', { aborted: true }))).toBe(
       'timeout',
@@ -201,7 +231,7 @@ describe('TextConverter: failures', () => {
   });
 
   it('fails when the output cannot be written', async () => {
-    const converter = new TextConverter('csv', 'json', LIMITS);
+    const converter = new TextConverter('csv', 'json', LIMITS, RUNNER);
     const output = new Writable({
       write(_chunk, _enc, cb) {
         cb(new Error('disk full'));

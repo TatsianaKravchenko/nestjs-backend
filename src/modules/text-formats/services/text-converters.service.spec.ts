@@ -8,12 +8,17 @@ import {
   TextConvertersService,
 } from './text-converters.service';
 
+const runner = { run: jest.fn(), warm: jest.fn() };
+
 const make = (configured?: unknown) => {
   const registry = new ConverterRegistry();
   const config = {
     get: jest.fn().mockReturnValue(configured),
   } as unknown as ConfigService;
-  return { registry, service: new TextConvertersService(registry, config) };
+  return {
+    registry,
+    service: new TextConvertersService(registry, config, runner),
+  };
 };
 
 describe('TextConvertersService', () => {
@@ -48,6 +53,18 @@ describe('TextConvertersService', () => {
       );
     },
   );
+
+  it('starts the worker ahead of the first request', () => {
+    runner.warm.mockClear();
+    make().service.onModuleInit();
+    expect(runner.warm).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses the configured timeout, else 30 s', () => {
+    expect(make().service.timeoutMs).toBe(TEXT_TIMEOUT_MS);
+    expect(make('5000').service.timeoutMs).toBe(5000);
+    expect(make('nope').service.timeoutMs).toBe(TEXT_TIMEOUT_MS);
+  });
 
   it('lists the directions grouped by source', () => {
     const { service } = make();

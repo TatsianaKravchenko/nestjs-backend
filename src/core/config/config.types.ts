@@ -121,6 +121,13 @@ export interface Config {
   TRANSFORM_JPEG_MAX_INPUT_BYTES?: number;
   /** Input limit of SVG files. */
   TRANSFORM_SVG_MAX_INPUT_BYTES?: number;
+  /** Worker threads per conversion pool (text, SVG); default: CPUs - 1, 1 to 4. */
+  TRANSFORM_WORKER_POOL_SIZE?: number;
+  /** libvips threads used by sharp (process-wide). */
+  TRANSFORM_SHARP_CONCURRENCY?: number;
+  /** Hard time limit of one text / image conversion, in milliseconds. */
+  TRANSFORM_TEXT_TIMEOUT_MS?: number;
+  TRANSFORM_IMAGE_TIMEOUT_MS?: number;
   /** History endpoints: requests per user in each window. */
   TRANSFORM_HISTORY_RATE_LIMIT?: number;
   TRANSFORM_HISTORY_RATE_WINDOW_MS?: number;

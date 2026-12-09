@@ -11,6 +11,8 @@ import {
   Min,
 } from 'class-validator';
 
+import { MAX_SIDE } from '../utils/image-limits';
+
 /** The text fields of `POST /images/convert`; the file is the only other part. */
 export const IMAGE_CONVERT_FIELDS = [
   'targetFormat',
@@ -21,7 +23,7 @@ export const IMAGE_CONVERT_FIELDS = [
 /** Longest `options` JSON that makes sense (four short keys). */
 export const OPTIONS_FIELD_MAX_LENGTH = 512;
 
-export const MAX_SIDE = 4096;
+export { MAX_SIDE };
 
 export class ImageConvertFieldsDto {
   @ApiProperty({ enum: ['png', 'jpeg'] })

@@ -1,19 +1,27 @@
+import sharp from 'sharp';
+
 import type { ConfigService } from '@/core/config/config.service';
 import { ConverterRegistry } from '@/modules/transformations/services/converter.registry';
 
 import {
   DEFAULT_IMAGE_MAX_INPUT_BYTES,
+  DEFAULT_SHARP_CONCURRENCY,
   IMAGE_MAX_OUTPUT_BYTES,
   IMAGE_TIMEOUT_MS,
   ImageConvertersService,
 } from './image-converters.service';
+
+const runner = { run: jest.fn(), warm: jest.fn() };
 
 const make = (values: Record<string, unknown> = {}) => {
   const registry = new ConverterRegistry();
   const config = {
     get: jest.fn((key: string) => values[key]),
   } as unknown as ConfigService;
-  return { registry, service: new ImageConvertersService(registry, config) };
+  return {
+    registry,
+    service: new ImageConvertersService(registry, config, runner),
+  };
 };
 
 describe('ImageConvertersService', () => {
@@ -31,6 +39,24 @@ describe('ImageConvertersService', () => {
     });
     expect(DEFAULT_IMAGE_MAX_INPUT_BYTES).toBe(10 * 1024 * 1024);
     expect(IMAGE_TIMEOUT_MS).toBe(30_000);
+  });
+
+  it('bounds the libvips concurrency (configurable, default 2)', () => {
+    make().service.onModuleInit();
+    expect(sharp.concurrency()).toBe(DEFAULT_SHARP_CONCURRENCY);
+    make({ TRANSFORM_SHARP_CONCURRENCY: '1' }).service.onModuleInit();
+    expect(sharp.concurrency()).toBe(1);
+    make({ TRANSFORM_SHARP_CONCURRENCY: 'x' }).service.onModuleInit();
+    expect(sharp.concurrency()).toBe(DEFAULT_SHARP_CONCURRENCY);
+  });
+
+  it('uses the configured timeout, else 30 s, and warms the svg worker', () => {
+    runner.warm.mockClear();
+    const { registry, service } = make({ TRANSFORM_IMAGE_TIMEOUT_MS: '4000' });
+    service.onModuleInit();
+    expect(registry.find('svg', 'png')?.limits.timeoutMs).toBe(4000);
+    expect(runner.warm).toHaveBeenCalledTimes(1);
+    expect(make().service.timeoutMs).toBe(IMAGE_TIMEOUT_MS);
   });
 
   it('has separate configurable limits for png, jpeg and svg', () => {

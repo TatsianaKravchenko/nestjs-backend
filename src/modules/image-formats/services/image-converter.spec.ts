@@ -7,7 +7,10 @@ import {
   type ConversionOutcome,
 } from '@/modules/transformations/services/converter';
 
+import { inlineRunner } from '@/modules/transformations/services/worker-pool';
+
 import type { ImageOptions } from '../utils/image-options';
+import { runSvgTask } from '../utils/svg-task';
 import {
   FALLBACK_SVG_SIDE,
   ImageConverter,
@@ -15,7 +18,12 @@ import {
   type ImageTarget,
 } from './image-converter';
 
-const LIMITS = { maxInputBytes: 10_000_000, maxOutputBytes: 1e9, timeoutMs: 1 };
+const RUNNER = inlineRunner(runSvgTask);
+const LIMITS = {
+  maxInputBytes: 10_000_000,
+  maxOutputBytes: 1e9,
+  timeoutMs: 30_000,
+};
 
 interface Run {
   outcome?: ConversionOutcome;
@@ -33,7 +41,7 @@ async function run(
   const output = new PassThrough();
   const chunks: Buffer[] = [];
   output.on('data', (chunk: Buffer) => chunks.push(chunk));
-  const converter = new ImageConverter(source, target, LIMITS);
+  const converter = new ImageConverter(source, target, LIMITS, RUNNER);
   try {
     const outcome = await converter.convert({
       input: Readable.from([Buffer.from(input)]),
@@ -457,7 +465,7 @@ describe('ImageConverter', () => {
   });
 
   it('exposes its direction and type', () => {
-    const converter = new ImageConverter('svg', 'png', LIMITS);
+    const converter = new ImageConverter('svg', 'png', LIMITS, RUNNER);
     expect([converter.type, converter.source, converter.target]).toEqual([
       'image',
       'svg',

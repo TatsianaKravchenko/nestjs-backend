@@ -1,4 +1,3 @@
-import { Resvg, renderAsync } from '@resvg/resvg-js';
 import sharp from 'sharp';
 import type { Readable } from 'stream';
 
@@ -10,14 +9,15 @@ import {
   type Converter,
   type ConverterLimits,
 } from '@/modules/transformations/services/converter';
+import type { TaskRunner } from '@/modules/transformations/services/worker-pool';
 
-import { MAX_SIDE } from '../dto/image-convert-fields.dto';
 import {
   DEFAULT_BACKGROUND,
   DEFAULT_QUALITY,
   type ImageOptions,
 } from '../utils/image-options';
-import { sanitizeSvg } from '../utils/svg-sanitizer';
+import { checkDimensions, MAX_PIXELS } from '../utils/image-limits';
+import type { SvgResult, SvgTask } from '../utils/svg-task';
 
 export const IMAGE_SOURCES = ['png', 'jpeg', 'svg'] as const;
 export type ImageSource = (typeof IMAGE_SOURCES)[number];
@@ -32,9 +32,7 @@ export const IMAGE_MEDIA: Record<
   jpeg: { contentType: 'image/jpeg', extension: 'jpeg' },
 };
 
-export const MAX_PIXELS = 16_777_216;
-/** Size of an SVG that declares neither a size nor a viewBox, and no option asks for one. */
-export const FALLBACK_SVG_SIDE = 1024;
+export { FALLBACK_SVG_SIDE, MAX_PIXELS } from '../utils/image-limits';
 
 async function readInput(input: Readable): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -49,21 +47,6 @@ const write = (request: ConversionRequest, data: Buffer): Promise<void> =>
 
 function checkAborted(signal: AbortSignal): void {
   if (signal.aborted) throw new ConverterFailure('timeout');
-}
-
-/** Dimensions and pixel count are checked from the header, before any decoding. */
-function checkDimensions(width: number, height: number): void {
-  if (
-    !Number.isFinite(width) ||
-    !Number.isFinite(height) ||
-    width < 1 ||
-    height < 1
-  ) {
-    throw new ConverterFailure('invalid_input');
-  }
-  if (width > MAX_SIDE || height > MAX_SIDE || width * height > MAX_PIXELS) {
-    throw new ConverterFailure('image_too_large');
-  }
 }
 
 /** `#rrggbb` (validated before) as a colour for sharp. */
@@ -95,43 +78,21 @@ function encode(
   return image.png().toBuffer();
 }
 
-/** Where the output box of an SVG comes from; see `svgBox`. */
-function svgBox(
-  natural: { width: number; height: number },
-  known: boolean,
-  options: ImageOptions,
-): [number, number] {
-  const { width, height } = options;
-  const usable =
-    Number.isFinite(natural.width) &&
-    Number.isFinite(natural.height) &&
-    natural.width > 0 &&
-    natural.height > 0;
-  if (width !== undefined && height !== undefined) return [width, height];
-  if (!usable) {
-    return [width ?? FALLBACK_SVG_SIDE, height ?? FALLBACK_SVG_SIDE];
-  }
-  if (width !== undefined) {
-    return [
-      width,
-      Math.max(1, Math.round((width * natural.height) / natural.width)),
-    ];
-  }
-  if (height !== undefined) {
-    return [
-      Math.max(1, Math.round((height * natural.width) / natural.height)),
-      height,
-    ];
-  }
-  return known
-    ? [Math.ceil(natural.width), Math.ceil(natural.height)]
-    : [FALLBACK_SVG_SIDE, FALLBACK_SVG_SIDE];
-}
+/**
+ * Whole seconds left until `deadline`, for sharp's `timeout` (an integer; zero
+ * would mean "no limit", so at least one).
+ */
+const secondsLeft = (deadline: number): number =>
+  Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
 
 /**
  * One direction between raster images and SVG, done by maintained libraries
  * (sharp for PNG/JPEG, resvg for SVG): no codec of our own. The converter
  * checks sizes before decoding, applies EXIF orientation, and re-encodes.
+ *
+ * Nothing CPU-bound runs on the main thread: the synchronous SVG work
+ * (sanitizing, resvg) runs in a worker that is terminated at the deadline, and
+ * every sharp pipeline carries the remaining time as its native `timeout`.
  */
 export class ImageConverter implements Converter {
   readonly type = TransformationType.IMAGE;
@@ -140,22 +101,36 @@ export class ImageConverter implements Converter {
     readonly source: ImageSource,
     readonly target: ImageTarget,
     readonly limits: ConverterLimits,
+    private readonly svgRunner: TaskRunner<SvgTask, SvgResult>,
   ) {}
 
   async convert(request: ConversionRequest): Promise<ConversionOutcome> {
+    const deadline = Date.now() + this.limits.timeoutMs;
     const data = await readInput(request.input);
     checkAborted(request.signal);
     const options = request.params as ImageOptions;
     const result =
       this.source === 'svg'
-        ? await this.fromSvg(data, options, request.signal)
-        : await this.fromRaster(data, options);
+        ? await this.fromSvg(data, options, request.signal, deadline)
+        : await this.fromRaster(data, options, deadline);
     checkAborted(request.signal);
     await write(request, result);
     return { ok: true, size: result.length, ...IMAGE_MEDIA[this.target] };
   }
 
-  private async fromRaster(data: Buffer, options: ImageOptions) {
+  /** A failure of a sharp pipeline that ran out of time is a timeout, not bad input. */
+  private failure(
+    deadline: number,
+    code: 'invalid_input' | 'conversion_failed',
+  ) {
+    return new ConverterFailure(Date.now() >= deadline ? 'timeout' : code);
+  }
+
+  private async fromRaster(
+    data: Buffer,
+    options: ImageOptions,
+    deadline: number,
+  ) {
     const input = {
       limitInputPixels: MAX_PIXELS,
       failOn: 'error',
@@ -174,9 +149,12 @@ export class ImageConverter implements Converter {
     checkDimensions(header.width ?? 0, header.height ?? 0);
     try {
       // `rotate()` applies the EXIF orientation and drops the tag.
-      return await encode(sharp(data, input).rotate(), this.target, options);
+      const image = sharp(data, input)
+        .timeout({ seconds: secondsLeft(deadline) })
+        .rotate();
+      return await encode(image, this.target, options);
     } catch {
-      throw new ConverterFailure('invalid_input');
+      throw this.failure(deadline, 'invalid_input');
     }
   }
 
@@ -184,55 +162,25 @@ export class ImageConverter implements Converter {
     data: Buffer,
     options: ImageOptions,
     signal: AbortSignal,
+    deadline: number,
   ) {
-    const { text, hasIntrinsicSize } = sanitizeSvg(data);
-    const renderOptions = { logLevel: 'off' } as const;
-    let natural: { width: number; height: number };
-    try {
-      const parsed = new Resvg(text, renderOptions);
-      natural = { width: parsed.width, height: parsed.height };
-    } catch {
-      throw new ConverterFailure('invalid_input');
-    }
-    const [boxWidth, boxHeight] = svgBox(natural, hasIntrinsicSize, options);
-    checkDimensions(boxWidth, boxHeight);
-    checkAborted(signal);
-
-    const usable = natural.width > 0 && natural.height > 0;
-    const byWidth =
-      !usable || boxWidth / natural.width <= boxHeight / natural.height;
-    let png: Buffer;
-    try {
-      const rendered = await renderAsync(
-        text,
-        {
-          ...renderOptions,
-          fitTo: byWidth
-            ? { mode: 'width', value: boxWidth }
-            : { mode: 'height', value: boxHeight },
-        },
-        signal,
-      );
-      png = rendered.asPng();
-    } catch {
-      checkAborted(signal);
-      throw new ConverterFailure('conversion_failed');
-    }
+    const { png, width, height } = await this.svgRunner.run(
+      { data, width: options.width, height: options.height },
+      { signal, deadline },
+    );
 
     try {
-      let image = sharp(png, { limitInputPixels: MAX_PIXELS });
+      let image = sharp(Buffer.from(png.buffer, png.byteOffset, png.length), {
+        limitInputPixels: MAX_PIXELS,
+      }).timeout({ seconds: secondsLeft(deadline) });
       const rendered = await image.metadata();
-      if (rendered.width !== boxWidth || rendered.height !== boxHeight) {
+      if (rendered.width !== width || rendered.height !== height) {
         // Both sizes given: exactly that size (stretched, no padding).
-        image = image.resize({
-          width: boxWidth,
-          height: boxHeight,
-          fit: 'fill',
-        });
+        image = image.resize({ width, height, fit: 'fill' });
       }
       return await encode(image, this.target, options);
     } catch {
-      throw new ConverterFailure('conversion_failed');
+      throw this.failure(deadline, 'conversion_failed');
     }
   }
 }

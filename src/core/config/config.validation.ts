@@ -224,6 +224,25 @@ export const configValidationSchema = Joi.object<Config>({
     .max(50 * 1024 * 1024)
     .optional()
     .default(10 * 1024 * 1024),
+  TRANSFORM_WORKER_POOL_SIZE: Joi.number().integer().min(1).max(16).optional(),
+  TRANSFORM_SHARP_CONCURRENCY: Joi.number()
+    .integer()
+    .min(1)
+    .max(16)
+    .optional()
+    .default(2),
+  TRANSFORM_TEXT_TIMEOUT_MS: Joi.number()
+    .integer()
+    .min(100)
+    .max(600000)
+    .optional()
+    .default(30000),
+  TRANSFORM_IMAGE_TIMEOUT_MS: Joi.number()
+    .integer()
+    .min(100)
+    .max(600000)
+    .optional()
+    .default(30000),
   TRANSFORM_SVG_MAX_INPUT_BYTES: Joi.number()
     .integer()
     .min(1024)
