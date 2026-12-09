@@ -73,7 +73,17 @@ export interface SanitizedSvg {
   text: string;
   /** The root declares a `viewBox`, `width` or `height`. */
   hasIntrinsicSize: boolean;
+  /** The root's attributes that decide the natural size (no content). */
+  rootAttributes: Record<string, string>;
 }
+
+/** Root attributes the natural size of an SVG is computed from. */
+const SIZE_ATTRIBUTES = new Set([
+  'width',
+  'height',
+  'viewbox',
+  'preserveaspectratio',
+]);
 
 /**
  * Validates an SVG before it reaches the renderer. Anything that could run
@@ -118,6 +128,7 @@ export function sanitizeSvg(data: Buffer): SanitizedSvg {
   }
 
   let hasIntrinsicSize = false;
+  const rootAttributes: Record<string, string> = {};
   let elements = 0;
   let roots = 0;
   const stack: { nodes: XmlNode[]; depth: number }[] = [
@@ -142,6 +153,12 @@ export function sanitizeSvg(data: Buffer): SanitizedSvg {
         if (depth === 1) {
           roots++;
           if (name !== 'svg') fail();
+          for (const [attribute, value] of Object.entries(attributes)) {
+            const lower = attribute.toLowerCase();
+            if (SIZE_ATTRIBUTES.has(lower) || lower.startsWith('xmlns')) {
+              rootAttributes[attribute] = String(value);
+            }
+          }
           hasIntrinsicSize = ['viewbox', 'width', 'height'].some((wanted) =>
             Object.keys(attributes).some(
               (attribute) => attribute.toLowerCase() === wanted,
@@ -158,5 +175,5 @@ export function sanitizeSvg(data: Buffer): SanitizedSvg {
     }
   }
   if (roots !== 1) fail();
-  return { text, hasIntrinsicSize };
+  return { text, hasIntrinsicSize, rootAttributes };
 }

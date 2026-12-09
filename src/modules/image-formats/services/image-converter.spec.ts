@@ -328,6 +328,23 @@ describe('ImageConverter', () => {
       );
     });
 
+    it('svg -> png draws <text> with the bundled fonts', async () => {
+      const result = await run(
+        'svg',
+        'png',
+        SVG(
+          'width="80" height="40"',
+          '<text x="2" y="30" font-size="28" fill="black">Hi</text>',
+        ),
+      );
+      expect(await size(result.data)).toEqual([80, 40, 'png']);
+      const { data } = await sharp(result.data)
+        .ensureAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      expect(data.some((value, i) => i % 4 === 3 && value > 0)).toBe(true);
+    });
+
     it('uses the viewBox when there is no width and height', async () => {
       const result = await run('svg', 'png', SVG('viewBox="0 0 30 10"'));
       expect(await size(result.data)).toEqual([30, 10, 'png']);
