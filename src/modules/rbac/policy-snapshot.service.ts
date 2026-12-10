@@ -3,9 +3,11 @@ import { DataSource } from 'typeorm';
 
 import { authorizationUnavailable } from '@/modules/auth/errors/auth.errors';
 
+import { GrantAction } from './entities/grant-action.entity';
+import { Grant } from './entities/grant.entity';
+import { PermissionAction } from './entities/permission-action.entity';
 import { Permission } from './entities/permission.entity';
 import { PolicyState } from './entities/policy-state.entity';
-import { RoleGrant } from './entities/role-grant.entity';
 import { UserRole } from './entities/user-role.entity';
 import { POLICY_STATE_ID } from './rbac.constants';
 import { normalizeName } from './rbac.utils';
@@ -131,12 +133,27 @@ export class PolicySnapshotService implements OnModuleInit {
           if (!state) {
             throw new Error('rbac_policy_state row is missing');
           }
-          const [permissions, grants, userRoles] = await Promise.all([
+          const [
+            permissions,
+            permissionActions,
+            grants,
+            grantActions,
+            userRoles,
+          ] = await Promise.all([
             manager.find(Permission),
-            manager.find(RoleGrant),
+            manager.find(PermissionAction),
+            manager.find(Grant),
+            manager.find(GrantAction),
             manager.find(UserRole),
           ]);
-          return this.build(state.version, permissions, grants, userRoles);
+          return this.build(
+            state.version,
+            permissions,
+            permissionActions,
+            grants,
+            grantActions,
+            userRoles,
+          );
         },
       );
 
@@ -166,10 +183,30 @@ export class PolicySnapshotService implements OnModuleInit {
   private build(
     version: number,
     permissions: Permission[],
-    grants: RoleGrant[],
+    permissionActions: PermissionAction[],
+    grants: Grant[],
+    grantActions: GrantAction[],
     userRoles: UserRole[],
   ): PolicySnapshot {
     const names = new Map(permissions.map((p) => [p.id, p.name]));
+
+    const supported = new Map<string, Set<string>>(
+      permissions.map((p) => [p.id, new Set<string>()]),
+    );
+    const actionNames = new Map<string, string>();
+    for (const row of permissionActions) {
+      supported.get(row.permissionId)?.add(row.action);
+      actionNames.set(row.id, row.action);
+    }
+
+    const explicit = new Map<string, Set<string>>();
+    for (const row of grantActions) {
+      const action = actionNames.get(row.permissionActionId);
+      if (!action) continue;
+      const set = explicit.get(row.grantId) ?? new Set<string>();
+      set.add(action);
+      explicit.set(row.grantId, set);
+    }
 
     const roleGrants = new Map<string, Map<string, GrantRule>>();
     for (const grant of grants) {
@@ -179,7 +216,7 @@ export class PolicySnapshotService implements OnModuleInit {
         roleGrants.get(grant.roleId) ?? new Map<string, GrantRule>();
       rules.set(permissionName, {
         allActions: grant.allActions,
-        actions: new Set(grant.actions),
+        actions: explicit.get(grant.id) ?? new Set<string>(),
       });
       roleGrants.set(grant.roleId, rules);
     }
@@ -192,7 +229,7 @@ export class PolicySnapshotService implements OnModuleInit {
     return {
       version,
       permissions: new Map(
-        permissions.map((p) => [p.name, new Set(p.actions)]),
+        permissions.map((p) => [p.name, supported.get(p.id) ?? new Set()]),
       ),
       roleGrants,
       userRoles: roles,

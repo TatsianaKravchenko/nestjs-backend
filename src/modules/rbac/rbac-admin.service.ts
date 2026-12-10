@@ -14,14 +14,23 @@ import { User } from '@/modules/users/entities/user.entity';
 import { GrantDto } from './dto/grant.dto';
 import { PermissionDto } from './dto/permission.dto';
 import { RoleDto } from './dto/role.dto';
+import { GrantAction } from './entities/grant-action.entity';
+import { Grant } from './entities/grant.entity';
 import { Permission } from './entities/permission.entity';
-import { RoleGrant } from './entities/role-grant.entity';
 import { Role } from './entities/role.entity';
 import { UserRole } from './entities/user-role.entity';
 import { PolicySnapshotService } from './policy-snapshot.service';
 import { hasActiveManageHolder } from './rbac-invariant';
 import { bumpPolicyVersion, lockPolicyVersion } from './policy-version';
 import { RBAC_MANAGE_ACTION, RBAC_PERMISSION } from './rbac.constants';
+import {
+  grantActionNames,
+  insertGrants,
+  insertPermissions,
+  permissionActionNames,
+  replaceGrantActions,
+  syncPermissionActions,
+} from './rbac-policy-writer';
 import { normalizeDescription } from './rbac.utils';
 
 const PG_UNIQUE_VIOLATION = '23505';
@@ -103,7 +112,7 @@ export class RbacAdminService {
     return this.mutate(async (m) => {
       const role = await this.requireRole(m, id);
       const [grants, users] = await Promise.all([
-        m.countBy(RoleGrant, { roleId: id }),
+        m.countBy(Grant, { roleId: id }),
         m.countBy(UserRole, { roleId: id }),
       ]);
       if (grants > 0 || users > 0) {
@@ -119,7 +128,12 @@ export class RbacAdminService {
 
   listPermissions(): Promise<PermissionResponse[]> {
     return this.read(async (m) =>
-      (await m.find(Permission, { order: { name: 'ASC' } })).map(toPermission),
+      (
+        await m.find(Permission, {
+          relations: { permissionActions: true },
+          order: { name: 'ASC' },
+        })
+      ).map(toPermission),
     );
   }
 
@@ -133,13 +147,13 @@ export class RbacAdminService {
     return this.mutate(async (m) => {
       const actions = uniqueActions(dto.actions);
       await this.assertNameFree(m, Permission, dto.name);
-      const permission = await m.save(
-        m.create(Permission, {
+      const [permission] = await insertPermissions(m, [
+        {
           name: dto.name,
           description: normalizeDescription(dto.description),
           actions,
-        }),
-      );
+        },
+      ]);
       return toPermission(permission);
     });
   }
@@ -154,28 +168,41 @@ export class RbacAdminService {
       await this.assertNameFree(m, Permission, dto.name, permission.id);
 
       // Grants for all actions follow the new list; explicit grants must stay valid.
-      const explicit = await m.findBy(RoleGrant, {
-        permissionId: id,
-        allActions: false,
-      });
       const keep = new Set(actions);
-      if (explicit.some((grant) => grant.actions.some((a) => !keep.has(a)))) {
+      const removed = permission.permissionActions.filter(
+        (row) => !keep.has(row.action),
+      );
+      if (
+        removed.length > 0 &&
+        (await m.existsBy(GrantAction, {
+          permissionActionId: In(removed.map((row) => row.id)),
+        }))
+      ) {
         throw new ConflictException(
           'An action to remove is used by an explicit grant',
         );
       }
 
+      const description = normalizeDescription(dto.description);
+      await m.update(Permission, permission.id, {
+        name: dto.name,
+        description,
+      });
       permission.name = dto.name;
-      permission.description = normalizeDescription(dto.description);
-      permission.actions = actions;
-      return toPermission(await m.save(permission));
+      permission.description = description;
+      permission.permissionActions = await syncPermissionActions(
+        m,
+        permission,
+        actions,
+      );
+      return toPermission(permission);
     });
   }
 
   deletePermission(id: string): Promise<void> {
     return this.mutate(async (m) => {
-      const permission = await this.requirePermission(m, id);
-      if ((await m.countBy(RoleGrant, { permissionId: id })) > 0) {
+      const permission = await this.requirePermission(m, id, false);
+      if ((await m.countBy(Grant, { permissionId: id })) > 0) {
         throw new ConflictException('Permission is still referenced by grants');
       }
       await m.remove(permission);
@@ -187,8 +214,11 @@ export class RbacAdminService {
   listGrants(): Promise<GrantResponse[]> {
     return this.read(async (m) => {
       const [grants, permissions] = await Promise.all([
-        m.find(RoleGrant, { order: { createdAt: 'ASC' } }),
-        m.find(Permission),
+        m.find(Grant, {
+          relations: { grantActions: { permissionAction: true } },
+          order: { createdAt: 'ASC' },
+        }),
+        m.find(Permission, { relations: { permissionActions: true } }),
       ]);
       const byId = new Map(permissions.map((p) => [p.id, p]));
       return grants.flatMap((grant) => {
@@ -200,7 +230,7 @@ export class RbacAdminService {
 
   getGrant(id: string): Promise<GrantResponse> {
     return this.read(async (m) => {
-      const grant = await this.requireGrant(m, id);
+      const grant = await this.requireGrant(m, id, true);
       return toGrant(
         grant,
         await this.requirePermission(m, grant.permissionId),
@@ -212,14 +242,11 @@ export class RbacAdminService {
     return this.mutate(async (m) => {
       const permission = await this.requireRefs(m, dto);
       await this.assertPairFree(m, dto);
-      const grant = await m.save(
-        m.create(RoleGrant, {
-          roleId: dto.roleId,
-          permissionId: dto.permissionId,
-          ...this.grantActions(permission, dto.actions),
-        }),
-      );
-      return toGrant(grant, permission);
+      const actions = this.explicitActions(permission, dto.actions);
+      const [grant] = await insertGrants(m, [
+        { roleId: dto.roleId, permission, actions },
+      ]);
+      return toGrantOf(grant, permission, actions);
     });
   }
 
@@ -228,12 +255,15 @@ export class RbacAdminService {
       const grant = await this.requireGrant(m, id);
       const permission = await this.requireRefs(m, dto);
       await this.assertPairFree(m, dto, grant.id);
+      const actions = this.explicitActions(permission, dto.actions);
       Object.assign(grant, {
         roleId: dto.roleId,
         permissionId: dto.permissionId,
-        ...this.grantActions(permission, dto.actions),
+        allActions: actions.length === 0,
       });
-      return toGrant(await m.save(grant), permission);
+      const saved = await m.save(grant);
+      await replaceGrantActions(m, saved.id, permission, actions);
+      return toGrantOf(saved, permission, actions);
     });
   }
 
@@ -349,8 +379,12 @@ export class RbacAdminService {
   private async requirePermission(
     manager: EntityManager,
     id: string,
+    withActions = true,
   ): Promise<Permission> {
-    const permission = await manager.findOneBy(Permission, { id });
+    const permission = await manager.findOne(Permission, {
+      where: { id },
+      relations: { permissionActions: withActions },
+    });
     if (!permission) throw new NotFoundException('Permission not found');
     return permission;
   }
@@ -358,8 +392,14 @@ export class RbacAdminService {
   private async requireGrant(
     manager: EntityManager,
     id: string,
-  ): Promise<RoleGrant> {
-    const grant = await manager.findOneBy(RoleGrant, { id });
+    withActions = false,
+  ): Promise<Grant> {
+    const grant = await manager.findOne(Grant, {
+      where: { id },
+      relations: withActions
+        ? { grantActions: { permissionAction: true } }
+        : undefined,
+    });
     if (!grant) throw new NotFoundException('Grant not found');
     return grant;
   }
@@ -399,7 +439,7 @@ export class RbacAdminService {
     dto: GrantDto,
     exceptId?: string,
   ): Promise<void> {
-    const existing = await manager.findOneBy(RoleGrant, {
+    const existing = await manager.findOneBy(Grant, {
       roleId: dto.roleId,
       permissionId: dto.permissionId,
     });
@@ -410,20 +450,20 @@ export class RbacAdminService {
     }
   }
 
-  /** No or empty actions mean all current and future actions. */
-  private grantActions(
+  /** Explicit actions of a grant; none means all current and future actions. */
+  private explicitActions(
     permission: Permission,
     requested: string[] | undefined,
-  ): Pick<RoleGrant, 'allActions' | 'actions'> {
+  ): string[] {
     if (!requested || requested.length === 0) {
-      return { allActions: true, actions: [] };
+      return [];
     }
     const actions = uniqueActions(requested);
-    const supported = new Set(permission.actions);
+    const supported = new Set(permissionActionNames(permission));
     if (actions.some((action) => !supported.has(action))) {
       throw new BadRequestException('actions must belong to the permission');
     }
-    return { allActions: false, actions };
+    return actions;
   }
 
   private async roleIdsOf(
@@ -447,15 +487,32 @@ function toRole(role: Role): RoleResponse {
 }
 
 function toPermission(permission: Permission): PermissionResponse {
-  return { ...toRole(permission), actions: permission.actions };
+  return { ...toRole(permission), actions: permissionActionNames(permission) };
 }
 
-function toGrant(grant: RoleGrant, permission: Permission): GrantResponse {
+function toGrant(grant: Grant, permission: Permission): GrantResponse {
+  return toGrantOf(
+    grant,
+    permission,
+    grant.allActions ? [] : grantActionNames(grant),
+  );
+}
+
+/** `explicit` are the grant's own actions; all-actions grants report the permission's. */
+function toGrantOf(
+  grant: Grant,
+  permission: Permission,
+  explicit: string[],
+): GrantResponse {
+  const chosen = new Set(explicit);
   return {
     id: grant.id,
     roleId: grant.roleId,
     permissionId: grant.permissionId,
     allActions: grant.allActions,
-    actions: grant.allActions ? permission.actions : grant.actions,
+    // Always in the permission's own order, however the grant was written.
+    actions: permissionActionNames(permission).filter(
+      (action) => grant.allActions || chosen.has(action),
+    ),
   };
 }

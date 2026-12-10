@@ -51,7 +51,13 @@ describe('hasActiveManageHolder', () => {
 
     const sql = (query.mock.calls[0][0] as string).replace(/\s+/g, ' ');
     expect(sql).toContain("u.status = 'active'");
-    expect(sql).toContain('g.all_actions OR $2 = ANY (g.actions)');
+    expect(sql).toContain('JOIN grants g ON g.role_id = ur.role_id');
+    expect(sql).toContain(
+      'JOIN permission_actions pa ON pa.permission_id = p.id AND pa.action = $2',
+    );
+    expect(sql).toContain('g.all_actions OR EXISTS');
+    expect(sql).toContain('FROM grant_actions ga');
+    expect(sql).not.toContain('ANY');
   });
 
   it('propagates database errors so the caller can roll back', async () => {

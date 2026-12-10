@@ -27,6 +27,7 @@ import { StagingStore } from '../src/modules/transformations/services/staging-st
 import { StoredFileWorker } from '../src/modules/transformations/services/stored-file.worker';
 import { StorageUnavailableError } from '../src/modules/transformations/services/object-storage';
 import { TransformationEraser } from '../src/modules/transformations/services/transformation-eraser';
+import { ensurePermission, insertGrant } from './support/rbac-sql';
 
 // Must not start with "e2e-" (the registration e2e deletes 'e2e-%' users).
 const PREFIX = 'stored-files-spec';
@@ -309,15 +310,14 @@ describe('Saved transformation results (e2e)', () => {
     app.db = app.get(DataSource);
     worker = app.get(StoredFileWorker);
 
-    await app.db.query(
-      `INSERT INTO permissions (name, actions)
-       VALUES ('transformations', '{convert,history,history_any,download,download_any}')
-       ON CONFLICT (name) DO NOTHING`,
-    );
-    await app.db.query(
-      `INSERT INTO permissions (name, actions) VALUES ('users', '{read}')
-       ON CONFLICT (name) DO NOTHING`,
-    );
+    await ensurePermission(app.db, 'transformations', [
+      'convert',
+      'history',
+      'history_any',
+      'download',
+      'download_any',
+    ]);
+    await ensurePermission(app.db, 'users', ['read']);
     const role = async (
       label: string,
       permission: string,
@@ -327,11 +327,7 @@ describe('Saved transformation results (e2e)', () => {
         'INSERT INTO roles (name) VALUES ($1) RETURNING id',
         [unique(label)],
       );
-      await app.db.query(
-        `INSERT INTO role_grants (role_id, permission_id, all_actions, actions)
-         SELECT $1, id, false, $2::varchar[] FROM permissions WHERE name = $3`,
-        [roles[0].id, actions, permission],
-      );
+      await insertGrant(app.db, roles[0].id, permission, actions);
       return roles[0].id;
     };
     userRole = await role('user', 'transformations', [
@@ -351,7 +347,7 @@ describe('Saved transformation results (e2e)', () => {
   afterAll(async () => {
     await app.db.query(`DELETE FROM users WHERE email LIKE '${PREFIX}-%'`);
     await app.db.query(
-      `DELETE FROM role_grants WHERE role_id IN
+      `DELETE FROM grants WHERE role_id IN
          (SELECT id FROM roles WHERE name LIKE '${PREFIX}-%')`,
     );
     await app.db.query(`DELETE FROM roles WHERE name LIKE '${PREFIX}-%'`);

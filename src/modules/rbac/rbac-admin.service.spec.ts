@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call */
+/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return */
 import {
   BadRequestException,
   ConflictException,
@@ -8,9 +8,11 @@ import {
 
 import { User } from '@/modules/users/entities/user.entity';
 
+import { GrantAction } from './entities/grant-action.entity';
+import { Grant } from './entities/grant.entity';
+import { PermissionAction } from './entities/permission-action.entity';
 import { Permission } from './entities/permission.entity';
 import { PolicyState } from './entities/policy-state.entity';
-import { RoleGrant } from './entities/role-grant.entity';
 import { Role } from './entities/role.entity';
 import { UserRole } from './entities/user-role.entity';
 import { PolicySnapshotService } from './policy-snapshot.service';
@@ -30,7 +32,15 @@ class FakeDb {
   failWith: unknown = null;
 
   constructor() {
-    for (const entity of [Role, Permission, RoleGrant, UserRole, User]) {
+    for (const entity of [
+      Role,
+      Permission,
+      PermissionAction,
+      Grant,
+      GrantAction,
+      UserRole,
+      User,
+    ]) {
       this.tables.set(entity as Entity, []);
     }
   }
@@ -39,10 +49,88 @@ class FakeDb {
     return this.tables.get(entity)!;
   }
 
+  /**
+   * Stores a row. A permission's `actions` become permission_actions rows and
+   * a grant's `actions` become grant_actions rows, like the real tables.
+   */
   seed(entity: Entity, row: Row): Row {
-    const full = { id: `id-${++this.seq}`, ...row };
+    const { actions, ...own } = row;
+    const full: Row = { id: `id-${++this.seq}`, ...own };
     this.rows(entity).push(full);
+    if (entity === (Permission as Entity)) {
+      (actions as string[]).forEach((action, position) =>
+        this.seed(PermissionAction as Entity, {
+          permissionId: full.id,
+          action,
+          position,
+        }),
+      );
+    } else if (entity === (Grant as Entity) && actions?.length) {
+      for (const action of actions as string[]) {
+        const pa = this.rows(PermissionAction as Entity).find(
+          (r) => r.permissionId === full.permissionId && r.action === action,
+        )!;
+        this.rows(GrantAction as Entity).push({
+          grantId: full.id,
+          permissionActionId: pa.id,
+        });
+      }
+    }
     return full;
+  }
+
+  /** Action names of a permission in its own order. */
+  actionsOf(permissionId: string): string[] {
+    return this.rows(PermissionAction as Entity)
+      .filter((r) => r.permissionId === permissionId)
+      .sort((a, b) => a.position - b.position)
+      .map((r) => r.action);
+  }
+
+  /** Explicit action names of a grant, in the permission's order. */
+  grantActionsOf(grantId: string): string[] {
+    return this.rows(GrantAction as Entity)
+      .filter((r) => r.grantId === grantId)
+      .map(
+        (r) =>
+          this.rows(PermissionAction as Entity).find(
+            (pa) => pa.id === r.permissionActionId,
+          )!,
+      )
+      .sort((a, b) => a.position - b.position)
+      .map((pa) => pa.action);
+  }
+
+  /** Copies a row with the relations a find asked for, like TypeORM would. */
+  private hydrate(
+    entity: Entity,
+    row: Row | undefined,
+    options: any,
+  ): Row | null {
+    if (!row) return null;
+    const relations = options?.relations ?? {};
+    if (entity === (Permission as Entity) && relations.permissionActions) {
+      return {
+        ...row,
+        permissionActions: this.rows(PermissionAction as Entity).filter(
+          (r) => r.permissionId === row.id,
+        ),
+      };
+    }
+    if (entity === (Grant as Entity) && relations.grantActions) {
+      return {
+        ...row,
+        grantActions: this.rows(GrantAction as Entity)
+          .filter((r) => r.grantId === row.id)
+          .map((r) => ({
+            ...r,
+            permissionAction: this.rows(PermissionAction as Entity).find(
+              (pa) => pa.id === r.permissionActionId,
+            ),
+          })),
+      };
+    }
+    return row;
   }
 
   private matches(row: Row, where: Row): boolean {
@@ -59,7 +147,11 @@ class FakeDb {
         return Promise.resolve({ id: 1, version: this.version });
       }
       return Promise.resolve(
-        this.rows(entity).find((r) => this.matches(r, options.where)) ?? null,
+        this.hydrate(
+          entity,
+          this.rows(entity).find((r) => this.matches(r, options.where)),
+          options,
+        ),
       );
     }),
     findOneBy: jest.fn((entity: Entity, where: Row) => {
@@ -74,9 +166,11 @@ class FakeDb {
         this.rows(entity).filter((r) => this.matches(r, where)),
       );
     }),
-    find: jest.fn((entity: Entity) => {
+    find: jest.fn((entity: Entity, options?: any) => {
       this.guard();
-      return Promise.resolve([...this.rows(entity)]);
+      return Promise.resolve(
+        this.rows(entity).map((row) => this.hydrate(entity, row, options)),
+      );
     }),
     countBy: jest.fn((entity: Entity, where: Row) =>
       Promise.resolve(
@@ -91,20 +185,62 @@ class FakeDb {
       Object.defineProperty(row, '__entity', { value: entity });
       return row;
     }),
-    /** Inserts rows that are not stored yet; stored rows are already updated in place. */
-    save: jest.fn((row: Row) => {
+    /**
+     * `save(row)` or `save(Entity, rows)`. Inserts rows that are not stored
+     * yet (stored rows are already updated in place) and cascades the actions
+     * of a new permission.
+     */
+    save: jest.fn((first: Row | Entity, second?: Row[]) => {
       this.guard();
-      const entity = row.__entity as Entity | undefined;
-      if (entity && !this.rows(entity).includes(row)) {
-        row.id ??= `id-${++this.seq}`;
-        this.rows(entity).push(row);
+      const save = (row: Row, entity?: Entity): Row => {
+        entity ??= row.__entity as Entity | undefined;
+        if (entity && !this.rows(entity).includes(row)) {
+          row.id ??= `id-${++this.seq}`;
+          const { permissionActions, ...own } = row;
+          if (permissionActions) {
+            for (const child of permissionActions as Row[]) {
+              child.id ??= `id-${++this.seq}`;
+              child.permissionId = row.id;
+              this.rows(PermissionAction as Entity).push(child);
+            }
+          }
+          this.rows(entity).push(permissionActions ? own : row);
+        }
+        return row;
+      };
+      if (typeof first === 'function') {
+        return Promise.resolve(
+          second!.map((row) => save(row, first as Entity)),
+        );
       }
-      return Promise.resolve(row);
+      return Promise.resolve(save(first));
+    }),
+    update: jest.fn((entity: Entity, id: string, data: Row) => {
+      Object.assign(this.rows(entity).find((r) => r.id === id)!, data);
+      return Promise.resolve();
     }),
     remove: jest.fn((row: Row) => {
-      for (const rows of this.tables.values()) {
+      for (const [entity, rows] of this.tables) {
         const index = rows.indexOf(row);
-        if (index >= 0) rows.splice(index, 1);
+        if (index < 0) continue;
+        rows.splice(index, 1);
+        // Foreign keys with ON DELETE CASCADE.
+        if (entity === (Permission as Entity)) {
+          this.tables.set(
+            PermissionAction as Entity,
+            this.rows(PermissionAction as Entity).filter(
+              (r) => r.permissionId !== row.id,
+            ),
+          );
+        }
+        if (entity === (Grant as Entity)) {
+          this.tables.set(
+            GrantAction as Entity,
+            this.rows(GrantAction as Entity).filter(
+              (r) => r.grantId !== row.id,
+            ),
+          );
+        }
       }
       return Promise.resolve(row);
     }),
@@ -122,15 +258,21 @@ class FakeDb {
     }),
     query: jest.fn((_sql: string, [permission, action]: string[]) => {
       const holders = this.rows(UserRole as Entity).filter((ur) =>
-        this.rows(RoleGrant as Entity).some((g) => {
+        this.rows(Grant as Entity).some((g) => {
           const p = this.rows(Permission as Entity).find(
             (x) => x.id === g.permissionId,
+          );
+          const pa = this.rows(PermissionAction as Entity).find(
+            (x) => x.permissionId === p?.id && x.action === action,
           );
           return (
             g.roleId === ur.roleId &&
             p?.name === permission &&
-            p.actions.includes(action) &&
-            (g.allActions || g.actions.includes(action))
+            !!pa &&
+            (g.allActions ||
+              this.rows(GrantAction as Entity).some(
+                (ga) => ga.grantId === g.id && ga.permissionActionId === pa.id,
+              ))
           );
         }),
       );
@@ -203,7 +345,7 @@ function withAdmin(db: FakeDb) {
     actions: ['manage'],
   });
   const role = db.seed(Role as Entity, { name: 'admin', description: null });
-  const grant = db.seed(RoleGrant as Entity, {
+  const grant = db.seed(Grant as Entity, {
     roleId: role.id,
     permissionId: permission.id,
     allActions: true,
@@ -312,7 +454,7 @@ describe('RbacAdminService roles', () => {
     const { service, db } = build();
     const withGrant = db.seed(Role as Entity, { name: 'g', description: null });
     const withUser = db.seed(Role as Entity, { name: 'u', description: null });
-    db.seed(RoleGrant as Entity, { roleId: withGrant.id });
+    db.seed(Grant as Entity, { roleId: withGrant.id });
     db.seed(UserRole as Entity, { userId: 'x', roleId: withUser.id });
 
     await expect(service.deleteRole(withGrant.id)).rejects.toBeInstanceOf(
@@ -372,7 +514,7 @@ describe('RbacAdminService permissions', () => {
       name: 'users',
       actions: ['read', 'update'],
     });
-    db.seed(RoleGrant as Entity, {
+    db.seed(Grant as Entity, {
       roleId: 'r',
       permissionId: permission.id,
       allActions: false,
@@ -385,7 +527,7 @@ describe('RbacAdminService permissions', () => {
         actions: ['read'],
       }),
     ).rejects.toBeInstanceOf(ConflictException);
-    expect(permission.actions).toEqual(['read', 'update']);
+    expect(db.actionsOf(permission.id)).toEqual(['read', 'update']);
   });
 
   it('lets all-actions grants follow a changed action list', async () => {
@@ -394,7 +536,7 @@ describe('RbacAdminService permissions', () => {
       name: 'users',
       actions: ['read', 'update'],
     });
-    db.seed(RoleGrant as Entity, {
+    db.seed(Grant as Entity, {
       roleId: 'r',
       permissionId: permission.id,
       allActions: true,
@@ -415,7 +557,7 @@ describe('RbacAdminService permissions', () => {
       name: 'users',
       actions: ['read'],
     });
-    db.seed(RoleGrant as Entity, { permissionId: permission.id });
+    db.seed(Grant as Entity, { permissionId: permission.id });
 
     await expect(
       service.deletePermission(permission.id),
@@ -465,7 +607,8 @@ describe('RbacAdminService grants', () => {
         allActions: true,
         actions: ['read', 'update'],
       });
-      expect(db.rows(RoleGrant as Entity)[0].actions).toEqual([]);
+      // All-actions grants store no action rows.
+      expect(db.rows(GrantAction as Entity)).toEqual([]);
     },
   );
 
@@ -546,6 +689,175 @@ describe('RbacAdminService grants', () => {
   });
 });
 
+describe('RbacAdminService normalized storage', () => {
+  it('stores one permission_actions row per action, in order', async () => {
+    const { service, db } = build();
+
+    const permission = await service.createPermission({
+      name: 'users',
+      actions: ['update', 'read', 'list'],
+    });
+
+    const rows = db.rows(PermissionAction as Entity);
+    expect(rows).toEqual([
+      expect.objectContaining({ action: 'update', position: 0 }),
+      expect.objectContaining({ action: 'read', position: 1 }),
+      expect.objectContaining({ action: 'list', position: 2 }),
+    ]);
+    expect(rows.every((r) => r.permissionId === permission.id)).toBe(true);
+    expect(permission.actions).toEqual(['update', 'read', 'list']);
+  });
+
+  it('syncs actions on update: keeps rows, adds new ones, deletes removed ones, reorders', async () => {
+    const { service, db } = build();
+    const permission = db.seed(Permission as Entity, {
+      name: 'users',
+      actions: ['read', 'update', 'delete'],
+    });
+    const readId = db
+      .rows(PermissionAction as Entity)
+      .find((r) => r.action === 'read')!.id;
+
+    const updated = await service.updatePermission(permission.id, {
+      name: 'users',
+      actions: ['list', 'read', 'update'],
+    });
+
+    expect(updated.actions).toEqual(['list', 'read', 'update']);
+    expect(db.actionsOf(permission.id)).toEqual(['list', 'read', 'update']);
+    expect(db.rows(PermissionAction as Entity)).toHaveLength(3);
+    // The kept action is the same row, so grants that reference it stay valid.
+    expect(
+      db.rows(PermissionAction as Entity).find((r) => r.action === 'read')!.id,
+    ).toBe(readId);
+  });
+
+  it('keeps explicit grants valid when only unused actions are removed', async () => {
+    const { service, db } = build();
+    const permission = db.seed(Permission as Entity, {
+      name: 'users',
+      actions: ['read', 'update'],
+    });
+    const grant = db.seed(Grant as Entity, {
+      roleId: 'r',
+      permissionId: permission.id,
+      allActions: false,
+      actions: ['read'],
+    });
+
+    await service.updatePermission(permission.id, {
+      name: 'users',
+      actions: ['read'],
+    });
+
+    expect(db.actionsOf(permission.id)).toEqual(['read']);
+    expect(db.grantActionsOf(grant.id)).toEqual(['read']);
+  });
+
+  it('removes a deleted permission together with its action rows', async () => {
+    const { service, db } = build();
+    const permission = db.seed(Permission as Entity, {
+      name: 'users',
+      actions: ['read', 'update'],
+    });
+
+    await service.deletePermission(permission.id);
+
+    expect(db.rows(PermissionAction as Entity)).toEqual([]);
+  });
+
+  it('stores explicit grant actions as rows pointing at the permission actions', async () => {
+    const { service, db } = build();
+    const role = db.seed(Role as Entity, { name: 'editor', description: null });
+    const permission = db.seed(Permission as Entity, {
+      name: 'users',
+      actions: ['read', 'update', 'delete'],
+    });
+
+    const grant = await service.createGrant({
+      roleId: role.id,
+      permissionId: permission.id,
+      actions: ['delete', 'read'],
+    });
+
+    expect(db.rows(Grant as Entity)).toEqual([
+      expect.objectContaining({ id: grant.id, allActions: false }),
+    ]);
+    expect(db.grantActionsOf(grant.id)).toEqual(['read', 'delete']);
+    // Reported in the permission's order, whatever order was requested.
+    expect(grant.actions).toEqual(['read', 'delete']);
+  });
+
+  it('replaces grant actions on update and clears them for an all-actions grant', async () => {
+    const { service, db } = build();
+    const role = db.seed(Role as Entity, { name: 'editor', description: null });
+    const permission = db.seed(Permission as Entity, {
+      name: 'users',
+      actions: ['read', 'update'],
+    });
+    const created = await service.createGrant({
+      roleId: role.id,
+      permissionId: permission.id,
+      actions: ['read'],
+    });
+
+    await service.updateGrant(created.id, {
+      roleId: role.id,
+      permissionId: permission.id,
+      actions: ['update'],
+    });
+    expect(db.grantActionsOf(created.id)).toEqual(['update']);
+
+    const all = await service.updateGrant(created.id, {
+      roleId: role.id,
+      permissionId: permission.id,
+    });
+    expect(all).toMatchObject({
+      allActions: true,
+      actions: ['read', 'update'],
+    });
+    expect(db.rows(GrantAction as Entity)).toEqual([]);
+  });
+
+  it('removes the action rows of a deleted grant', async () => {
+    const { service, db } = build();
+    const role = db.seed(Role as Entity, { name: 'editor', description: null });
+    const permission = db.seed(Permission as Entity, {
+      name: 'users',
+      actions: ['read'],
+    });
+    const grant = await service.createGrant({
+      roleId: role.id,
+      permissionId: permission.id,
+      actions: ['read'],
+    });
+
+    await service.deleteGrant(grant.id);
+
+    expect(db.rows(GrantAction as Entity)).toEqual([]);
+    expect(db.rows(PermissionAction as Entity)).toHaveLength(1);
+  });
+
+  it('rejects actions that belong to another permission (400)', async () => {
+    const { service, db } = build();
+    const role = db.seed(Role as Entity, { name: 'editor', description: null });
+    db.seed(Permission as Entity, { name: 'files', actions: ['purge'] });
+    const users = db.seed(Permission as Entity, {
+      name: 'users',
+      actions: ['read'],
+    });
+
+    await expect(
+      service.createGrant({
+        roleId: role.id,
+        permissionId: users.id,
+        actions: ['purge'],
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(db.rows(GrantAction as Entity)).toEqual([]);
+  });
+});
+
 describe('RbacAdminService user roles', () => {
   it('replaces the roles of a user and returns only ids', async () => {
     const { service, db } = build();
@@ -606,7 +918,7 @@ describe('RbacAdminService last rbac@manage holder', () => {
       ConflictException,
     );
 
-    expect(db.rows(RoleGrant as Entity)).toHaveLength(1);
+    expect(db.rows(Grant as Entity)).toHaveLength(1);
     expect(db.version).toBe(1);
   });
 
@@ -633,7 +945,7 @@ describe('RbacAdminService last rbac@manage holder', () => {
         actions: ['other'],
       }),
     ).rejects.toBeInstanceOf(ConflictException);
-    expect(permission.actions).toEqual(['manage']);
+    expect(db.actionsOf(permission.id)).toEqual(['manage']);
   });
 
   it('allows the change while another holder remains', async () => {

@@ -5,10 +5,10 @@ import { ConfigService } from '@/core/config/config.service';
 import { User } from '@/modules/users/entities/user.entity';
 
 import { Permission } from './entities/permission.entity';
-import { RoleGrant } from './entities/role-grant.entity';
 import { Role } from './entities/role.entity';
 import { UserRole } from './entities/user-role.entity';
 import { PolicySnapshotService } from './policy-snapshot.service';
+import { insertGrants, insertPermissions } from './rbac-policy-writer';
 import { bumpPolicyVersion, lockPolicyVersion } from './policy-version';
 import {
   ADMIN_ROLE,
@@ -66,17 +66,17 @@ export class RbacBootstrapService implements OnApplicationBootstrap {
         return false;
       }
 
-      const [rbac, users] = await manager.save(Permission, [
-        manager.create(Permission, {
+      const [rbac, users] = await insertPermissions(manager, [
+        {
           name: RBAC_PERMISSION,
           description: 'Manage roles, permissions, grants and user roles',
           actions: [RBAC_MANAGE_ACTION],
-        }),
-        manager.create(Permission, {
+        },
+        {
           name: USERS_PERMISSION,
           description: 'Users and their profiles',
           actions: USERS_ACTIONS,
-        }),
+        },
       ]);
       const [userRole, adminRole] = await manager.save(Role, [
         manager.create(Role, {
@@ -88,25 +88,14 @@ export class RbacBootstrapService implements OnApplicationBootstrap {
           description: 'Full access',
         }),
       ]);
-      await manager.save(RoleGrant, [
-        manager.create(RoleGrant, {
+      await insertGrants(manager, [
+        {
           roleId: userRole.id,
-          permissionId: users.id,
-          allActions: false,
+          permission: users,
           actions: ['read', 'update', 'delete'],
-        }),
-        manager.create(RoleGrant, {
-          roleId: adminRole.id,
-          permissionId: rbac.id,
-          allActions: true,
-          actions: [],
-        }),
-        manager.create(RoleGrant, {
-          roleId: adminRole.id,
-          permissionId: users.id,
-          allActions: true,
-          actions: [],
-        }),
+        },
+        { roleId: adminRole.id, permission: rbac },
+        { roleId: adminRole.id, permission: users },
       ]);
 
       await manager.query(

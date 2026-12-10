@@ -2,12 +2,14 @@
 import { ConfigService } from '@/core/config/config.service';
 import { User } from '@/modules/users/entities/user.entity';
 
+import { GrantAction } from './entities/grant-action.entity';
+import { Grant } from './entities/grant.entity';
 import { Permission } from './entities/permission.entity';
 import { PolicyState } from './entities/policy-state.entity';
-import { RoleGrant } from './entities/role-grant.entity';
 import { Role } from './entities/role.entity';
 import { PolicySnapshotService } from './policy-snapshot.service';
 import { RbacBootstrapService } from './rbac-bootstrap.service';
+import { USERS_ACTIONS } from './rbac.constants';
 
 const ADMIN_ID = '11111111-1111-4111-8111-111111111111';
 
@@ -38,9 +40,23 @@ function build(options: {
       ),
     ),
     create: jest.fn((_entity: unknown, data: object) => ({ ...data })),
+    // Like TypeORM: assigns ids, also to cascaded permission actions.
     save: jest.fn((_entity: unknown, rows: object[]) =>
-      Promise.resolve(rows.map((row) => ({ id: `id-${++seq}`, ...row }))),
+      Promise.resolve(
+        rows.map((row) => {
+          const saved: Record<string, unknown> = { id: `id-${++seq}`, ...row };
+          const children = saved.permissionActions as object[] | undefined;
+          if (children) {
+            saved.permissionActions = children.map((child) => ({
+              id: `id-${++seq}`,
+              ...child,
+            }));
+          }
+          return saved;
+        }),
+      ),
     ),
+    insert: jest.fn().mockResolvedValue(undefined),
     query: jest.fn().mockResolvedValue(undefined),
     existsBy: jest.fn().mockResolvedValue(options.adminExists ?? true),
     createQueryBuilder: jest.fn(() => builder),
@@ -73,19 +89,44 @@ describe('RbacBootstrapService', () => {
 
     const permissions = manager.save.mock.calls[0][1] as Permission[];
     expect(permissions.map((p) => p.name)).toEqual(['rbac', 'users']);
-    expect(permissions[0].actions).toEqual(['manage']);
+    expect(permissions[0].permissionActions.map((a) => a.action)).toEqual([
+      'manage',
+    ]);
+    expect(permissions[1].permissionActions.map((a) => a.action)).toEqual(
+      USERS_ACTIONS,
+    );
+    expect(permissions[1].permissionActions.map((a) => a.position)).toEqual(
+      USERS_ACTIONS.map((_, i) => i),
+    );
 
     const roles = manager.save.mock.calls[1][1] as Role[];
     expect(roles.map((r) => r.name)).toEqual(['user', 'admin']);
 
-    const grants = manager.save.mock.calls[2][1] as RoleGrant[];
-    const [userUsers, adminRbac, adminUsers] = grants;
-    expect(userUsers).toMatchObject({
-      allActions: false,
-      actions: ['read', 'update', 'delete'],
-    });
-    expect(adminRbac).toMatchObject({ allActions: true, actions: [] });
-    expect(adminUsers).toMatchObject({ allActions: true, actions: [] });
+    const [userUsers, adminRbac, adminUsers] = (
+      manager.save.mock.calls[2][1] as Grant[]
+    ).map((grant) => grant.allActions);
+    expect([userUsers, adminRbac, adminUsers]).toEqual([false, true, true]);
+
+    // Only the explicit grant gets action rows, pointing at the users permission.
+    const [entity, rows] = manager.insert.mock.calls[0] as [
+      unknown,
+      GrantAction[],
+    ];
+    expect(entity).toBe(GrantAction);
+    const grants = manager.save.mock.calls[2][1] as Grant[];
+    const savedPermissions = (await manager.save.mock.results[0]
+      .value) as Permission[];
+    const names = new Map(
+      savedPermissions[1].permissionActions.map((a) => [a.id, a.action]),
+    );
+    expect(rows.map((r) => names.get(r.permissionActionId))).toEqual([
+      'read',
+      'update',
+      'delete',
+    ]);
+    expect(new Set(rows.map((r) => r.grantId)).size).toBe(1);
+    expect(grants).toHaveLength(3);
+    expect(manager.insert).toHaveBeenCalledTimes(1);
   });
 
   it('gives every existing active user the user role', async () => {

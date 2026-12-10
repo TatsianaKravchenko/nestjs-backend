@@ -5,18 +5,21 @@ import {
   Index,
   JoinColumn,
   ManyToOne,
+  OneToMany,
   PrimaryGeneratedColumn,
+  type Relation,
   Unique,
   UpdateDateColumn,
 } from 'typeorm';
 
+import { GrantAction } from './grant-action.entity';
 import { Permission } from './permission.entity';
 import { Role } from './role.entity';
 
 /** Gives a role some (or all) actions of a permission. One grant per role-permission pair. */
-@Entity('role_grants')
+@Entity('grants')
 @Unique(['roleId', 'permissionId'])
-export class RoleGrant {
+export class Grant {
   @PrimaryGeneratedColumn('uuid')
   id!: string;
 
@@ -40,13 +43,8 @@ export class RoleGrant {
   allActions!: boolean;
 
   /** Explicit actions; always empty when `allActions` is true. */
-  @Column({
-    type: 'varchar',
-    length: 64,
-    array: true,
-    default: () => "'{}'",
-  })
-  actions!: string[];
+  @OneToMany(() => GrantAction, (grantAction) => grantAction.grant)
+  grantActions!: Relation<GrantAction[]>;
 
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
   createdAt!: Date;

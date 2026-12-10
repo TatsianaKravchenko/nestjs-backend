@@ -24,6 +24,7 @@ import { TokenService } from '../src/modules/auth/services/token.service';
 import { PolicySnapshotService } from '../src/modules/rbac/policy-snapshot.service';
 import { PHOTO_STORAGE } from '../src/modules/users/storage/photo-storage';
 import { UsersService } from '../src/modules/users/users.service';
+import { ensurePermission, insertGrant } from './support/rbac-sql';
 
 // Must not start with "e2e-" (the registration e2e deletes 'e2e-%' users).
 const PREFIX = 'profile-spec';
@@ -157,11 +158,7 @@ describe('User profile read (e2e)', () => {
       'INSERT INTO roles (name) VALUES ($1) RETURNING id',
       [unique(label)],
     );
-    await app.db.query(
-      `INSERT INTO role_grants (role_id, permission_id, all_actions, actions)
-       SELECT $1, id, false, $2::varchar[] FROM permissions WHERE name = 'users'`,
-      [roles[0].id, actions],
-    );
+    await insertGrant(app.db, roles[0].id, 'users', actions);
     return roles[0].id;
   };
 
@@ -171,13 +168,13 @@ describe('User profile read (e2e)', () => {
     app = await createApp(storageDir);
 
     // The `users` permission must offer read and read_any (shared, never deleted).
-    await app.db.query(
-      `INSERT INTO permissions (name, actions)
-       VALUES ('users', '{read,read_any,update,delete,list}')
-       ON CONFLICT (name) DO UPDATE SET actions = (
-         SELECT array_agg(DISTINCT a) FROM unnest(permissions.actions || '{read,read_any}'::varchar[]) a
-       )`,
-    );
+    await ensurePermission(app.db, 'users', [
+      'read',
+      'read_any',
+      'update',
+      'delete',
+      'list',
+    ]);
     readerRoleId = await createRole('reader', ['read']);
     readAnyRoleId = await createRole('reader-any', ['read', 'read_any']);
     const onlyAnyRoleId = await createRole('only-any', ['read_any']);
@@ -202,7 +199,7 @@ describe('User profile read (e2e)', () => {
          (SELECT id FROM users WHERE email LIKE '${PREFIX}-%${DOMAIN}')`,
     );
     await app.db.query(
-      `DELETE FROM role_grants WHERE role_id IN
+      `DELETE FROM grants WHERE role_id IN
          (SELECT id FROM roles WHERE name LIKE '${PREFIX}-%')`,
     );
     await app.db.query(`DELETE FROM roles WHERE name LIKE '${PREFIX}-%'`);

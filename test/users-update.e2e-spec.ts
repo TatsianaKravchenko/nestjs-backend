@@ -23,6 +23,7 @@ import { MailService } from '../src/modules/auth/services/mail.service';
 import { TokenService } from '../src/modules/auth/services/token.service';
 import { PHOTO_STORAGE } from '../src/modules/users/storage/photo-storage';
 import { StorageCleanupWorker } from '../src/modules/users/storage/storage-cleanup.worker';
+import { ensurePermission, insertGrant } from './support/rbac-sql';
 
 // Must not start with "e2e-" (the registration e2e deletes 'e2e-%' users).
 const PREFIX = 'update-spec';
@@ -224,29 +225,23 @@ describe('User profile update (e2e)', () => {
     worker = app.get(StorageCleanupWorker);
     storage = app.get(PHOTO_STORAGE);
 
-    await app.db.query(
-      `INSERT INTO permissions (name, actions) VALUES ('rbac', '{manage}')
-       ON CONFLICT (name) DO NOTHING`,
-    );
-    await app.db.query(
-      `INSERT INTO permissions (name, actions)
-       VALUES ('users', '{read,read_any,update,update_any,delete,delete_any,list}')
-       ON CONFLICT (name) DO UPDATE SET actions = (
-         SELECT array_agg(DISTINCT a) FROM unnest(permissions.actions ||
-           '{read,read_any,update,update_any,delete,delete_any,list}'::varchar[]) a
-       )`,
-    );
+    await ensurePermission(app.db, 'rbac', ['manage']);
+    await ensurePermission(app.db, 'users', [
+      'read',
+      'read_any',
+      'update',
+      'update_any',
+      'delete',
+      'delete_any',
+      'list',
+    ]);
     const role = async (label: string, grants: [string, string[]][]) => {
       const roles: { id: string }[] = await app.db.query(
         'INSERT INTO roles (name) VALUES ($1) RETURNING id',
         [unique(label)],
       );
       for (const [permission, actions] of grants) {
-        await app.db.query(
-          `INSERT INTO role_grants (role_id, permission_id, all_actions, actions)
-           SELECT $1, id, false, $2::varchar[] FROM permissions WHERE name = $3`,
-          [roles[0].id, actions, permission],
-        );
+        await insertGrant(app.db, roles[0].id, permission, actions);
       }
       return roles[0].id;
     };
@@ -273,7 +268,7 @@ describe('User profile update (e2e)', () => {
          (SELECT id FROM users WHERE email LIKE '${PREFIX}-%${DOMAIN}' OR email LIKE 'new-${PREFIX}-%')`,
     );
     await app.db.query(
-      `DELETE FROM role_grants WHERE role_id IN
+      `DELETE FROM grants WHERE role_id IN
          (SELECT id FROM roles WHERE name LIKE '${PREFIX}-%')`,
     );
     await app.db.query(`DELETE FROM roles WHERE name LIKE '${PREFIX}-%'`);
@@ -520,7 +515,7 @@ describe('User profile update (e2e)', () => {
       const others: { id: string }[] = await app.db.query(
         `SELECT DISTINCT u.id FROM users u
            JOIN user_roles ur ON ur.user_id = u.id
-           JOIN role_grants g ON g.role_id = ur.role_id
+           JOIN grants g ON g.role_id = ur.role_id
            JOIN permissions p ON p.id = g.permission_id
           WHERE u.status = 'active' AND p.name = 'rbac' AND u.id NOT IN ($1, $2)`,
         [actor, holder],
@@ -561,7 +556,7 @@ describe('User profile update (e2e)', () => {
       const others: { id: string }[] = await app.db.query(
         `SELECT DISTINCT u.id FROM users u
            JOIN user_roles ur ON ur.user_id = u.id
-           JOIN role_grants g ON g.role_id = ur.role_id
+           JOIN grants g ON g.role_id = ur.role_id
            JOIN permissions p ON p.id = g.permission_id
           WHERE u.status = 'active' AND p.name = 'rbac' AND u.id NOT IN ($1, $2)`,
         [a, b],

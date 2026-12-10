@@ -2,7 +2,8 @@
 import { Logger } from '@nestjs/common';
 
 import { Permission } from '@/modules/rbac/entities/permission.entity';
-import { RoleGrant } from '@/modules/rbac/entities/role-grant.entity';
+import { GrantAction } from '@/modules/rbac/entities/grant-action.entity';
+import { Grant } from '@/modules/rbac/entities/grant.entity';
 import { Role } from '@/modules/rbac/entities/role.entity';
 import {
   bumpPolicyVersion,
@@ -22,6 +23,7 @@ describe('TransformationsPolicyService', () => {
     findOneBy: jest.fn(),
     create: jest.fn((_type: unknown, data: object) => ({ ...data })),
     save: jest.fn(),
+    insert: jest.fn(),
   };
   const dataSource = {
     transaction: jest.fn((work: (m: typeof manager) => unknown) =>
@@ -44,9 +46,24 @@ describe('TransformationsPolicyService', () => {
       (_type: unknown, where: { name: string }) =>
         Promise.resolve(roles[where.name] ?? null),
     );
-    manager.save.mockImplementation((first: unknown, second?: unknown) =>
-      Promise.resolve(second ?? { ...(first as object), id: 'perm-1' }),
+    // Like TypeORM: assigns ids, also to cascaded permission actions.
+    manager.save.mockImplementation(
+      (type: unknown, rows: Record<string, unknown>[]) =>
+        Promise.resolve(
+          rows.map((row, i) => ({
+            ...row,
+            id: type === Permission ? 'perm-1' : `grant-${i + 1}`,
+            ...(row.permissionActions
+              ? {
+                  permissionActions: (row.permissionActions as object[]).map(
+                    (a, j) => ({ ...a, id: `pa-${j}` }),
+                  ),
+                }
+              : {}),
+          })),
+        ),
     );
+    manager.insert.mockResolvedValue(undefined);
     (lockPolicyVersion as jest.Mock).mockResolvedValue(1);
     (bumpPolicyVersion as jest.Mock).mockResolvedValue(2);
     rbacBootstrap.bootstrap.mockResolvedValue(false);
@@ -64,46 +81,43 @@ describe('TransformationsPolicyService', () => {
       await expect(service.ensure()).resolves.toBe('created');
 
       expect(lockPolicyVersion).toHaveBeenCalled();
-      expect(manager.create).toHaveBeenCalledWith(
-        Permission,
-        expect.objectContaining({
-          name: 'transformations',
-          actions: [
-            'convert',
-            'history',
-            'history_any',
-            'download',
-            'download_any',
-          ],
-        }),
-      );
+      const permissions = manager.save.mock.calls.find(
+        ([type]) => type === Permission,
+      )?.[1] as { name: string; permissionActions: object[] }[];
+      expect(permissions[0].name).toBe('transformations');
+      expect(permissions[0].permissionActions).toEqual([
+        { action: 'convert', position: 0 },
+        { action: 'history', position: 1 },
+        { action: 'history_any', position: 2 },
+        { action: 'download', position: 3 },
+        { action: 'download_any', position: 4 },
+      ]);
       const grants = manager.save.mock.calls.find(
-        ([type]) => type === RoleGrant,
+        ([type]) => type === Grant,
       )?.[1];
       expect(grants).toEqual([
-        {
-          roleId: 'role-user',
-          permissionId: 'perm-1',
-          allActions: false,
-          actions: ['convert', 'history', 'download'],
-        },
-        {
-          roleId: 'role-admin',
-          permissionId: 'perm-1',
-          allActions: true,
-          actions: [],
-        },
+        { roleId: 'role-user', permissionId: 'perm-1', allActions: false },
+        { roleId: 'role-admin', permissionId: 'perm-1', allActions: true },
+      ]);
+      // Only the explicit user grant gets action rows: convert, history, download.
+      expect(manager.insert).toHaveBeenCalledTimes(1);
+      expect(manager.insert).toHaveBeenCalledWith(GrantAction, [
+        { grantId: 'grant-1', permissionActionId: 'pa-0' },
+        { grantId: 'grant-1', permissionActionId: 'pa-1' },
+        { grantId: 'grant-1', permissionActionId: 'pa-3' },
       ]);
       expect(bumpPolicyVersion).toHaveBeenCalledTimes(1);
     });
 
     it('does not give the user role the *_any actions', async () => {
       await service.ensure();
-      const grants = manager.save.mock.calls.find(
-        ([type]) => type === RoleGrant,
-      )?.[1];
-      expect(grants[0].actions).not.toContain('history_any');
-      expect(grants[0].actions).not.toContain('download_any');
+      const rows = manager.insert.mock.calls[0][1] as {
+        permissionActionId: string;
+      }[];
+      // history_any is pa-2 and download_any is pa-4.
+      const ids = rows.map((r) => r.permissionActionId);
+      expect(ids).not.toContain('pa-2');
+      expect(ids).not.toContain('pa-4');
     });
 
     it('grants only the user role when there is no admin role', async () => {
@@ -112,7 +126,7 @@ describe('TransformationsPolicyService', () => {
       await expect(service.ensure()).resolves.toBe('created');
 
       const grants = manager.save.mock.calls.find(
-        ([type]) => type === RoleGrant,
+        ([type]) => type === Grant,
       )?.[1];
       expect(grants).toHaveLength(1);
       expect(grants[0].roleId).toBe('role-user');

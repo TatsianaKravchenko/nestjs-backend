@@ -7,7 +7,9 @@ import { SessionModule } from '@/modules/auth/session.module';
 import { DefaultRoleService } from './default-role.service';
 import { Permission } from './entities/permission.entity';
 import { PolicyState } from './entities/policy-state.entity';
-import { RoleGrant } from './entities/role-grant.entity';
+import { GrantAction } from './entities/grant-action.entity';
+import { Grant } from './entities/grant.entity';
+import { PermissionAction } from './entities/permission-action.entity';
 import { Role } from './entities/role.entity';
 import { UserRole } from './entities/user-role.entity';
 import { PolicySnapshotService } from './policy-snapshot.service';
@@ -23,7 +25,9 @@ import { RbacGuard } from './rbac.guard';
     TypeOrmModule.forFeature([
       Role,
       Permission,
-      RoleGrant,
+      PermissionAction,
+      Grant,
+      GrantAction,
       UserRole,
       PolicyState,
     ]),

@@ -2,9 +2,13 @@ import {
   Column,
   CreateDateColumn,
   Entity,
+  OneToMany,
   PrimaryGeneratedColumn,
+  type Relation,
   UpdateDateColumn,
 } from 'typeorm';
+
+import { PermissionAction } from './permission-action.entity';
 
 @Entity('permissions')
 export class Permission {
@@ -18,9 +22,14 @@ export class Permission {
   @Column({ type: 'varchar', length: 500, nullable: true })
   description!: string | null;
 
-  /** Unique, normalized actions this permission supports, e.g. `read`. */
-  @Column({ type: 'varchar', length: 64, array: true })
-  actions!: string[];
+  /**
+   * Unique, normalized actions this permission supports, e.g. `read`.
+   * Only populated when loaded with the relation (or just created).
+   */
+  @OneToMany(() => PermissionAction, (action) => action.permission, {
+    cascade: ['insert'],
+  })
+  permissionActions!: Relation<PermissionAction[]>;
 
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
   createdAt!: Date;

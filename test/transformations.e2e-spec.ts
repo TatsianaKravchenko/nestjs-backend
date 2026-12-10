@@ -56,6 +56,7 @@ import { TransformationsPolicyService } from '../src/modules/transformations/ser
 import { TextConvertersService } from '../src/modules/text-formats/services/text-converters.service';
 import { TransformationsModule } from '../src/modules/transformations/transformations.module';
 import { UserEraserRegistry } from '../src/modules/users/deletion/services/user-eraser.registry';
+import { ensurePermission, insertGrant } from './support/rbac-sql';
 
 /**
  * The real guard chain (access token -> CSRF -> RBAC) in front of the shared
@@ -325,26 +326,21 @@ describe('File transformations foundation (e2e)', () => {
       ),
     );
 
-    await app.db.query(
-      `INSERT INTO permissions (name, actions)
-       VALUES ('transformations', '{convert,history,history_any,download,download_any}')
-       ON CONFLICT (name) DO NOTHING`,
-    );
-    await app.db.query(
-      `INSERT INTO permissions (name, actions) VALUES ('users', '{read}')
-       ON CONFLICT (name) DO NOTHING`,
-    );
+    await ensurePermission(app.db, 'transformations', [
+      'convert',
+      'history',
+      'history_any',
+      'download',
+      'download_any',
+    ]);
+    await ensurePermission(app.db, 'users', ['read']);
     const role = async (label: string, grants: [string, string[]][]) => {
       const roles: { id: string }[] = await app.db.query(
         'INSERT INTO roles (name) VALUES ($1) RETURNING id',
         [unique(label)],
       );
       for (const [permission, actions] of grants) {
-        await app.db.query(
-          `INSERT INTO role_grants (role_id, permission_id, all_actions, actions)
-           SELECT $1, id, false, $2::varchar[] FROM permissions WHERE name = $3`,
-          [roles[0].id, actions, permission],
-        );
+        await insertGrant(app.db, roles[0].id, permission, actions);
       }
       return roles[0].id;
     };
@@ -356,7 +352,7 @@ describe('File transformations foundation (e2e)', () => {
   afterAll(async () => {
     await app.db.query(`DELETE FROM users WHERE email LIKE '${PREFIX}-%'`);
     await app.db.query(
-      `DELETE FROM role_grants WHERE role_id IN
+      `DELETE FROM grants WHERE role_id IN
          (SELECT id FROM roles WHERE name LIKE '${PREFIX}-%')`,
     );
     await app.db.query(`DELETE FROM roles WHERE name LIKE '${PREFIX}-%'`);
@@ -646,14 +642,26 @@ describe('File transformations foundation (e2e)', () => {
     const permissionRow = async () =>
       (
         await app.db.query(
-          `SELECT id, actions FROM permissions WHERE name = 'transformations'`,
+          `SELECT p.id,
+                COALESCE(array_agg(pa.action ORDER BY pa.position)
+                         FILTER (WHERE pa.id IS NOT NULL), '{}') AS actions
+           FROM permissions p
+           LEFT JOIN permission_actions pa ON pa.permission_id = p.id
+          WHERE p.name = 'transformations'
+          GROUP BY p.id`,
         )
       )[0] as { id: string; actions: string[] } | undefined;
     const defaultGrants = async (permissionId: string) => {
       const grants: DefaultGrant[] = await app.db.query(
-        `SELECT r.name, g.all_actions, g.actions
-           FROM role_grants g JOIN roles r ON r.id = g.role_id
-          WHERE g.permission_id = $1 AND r.name IN ('user', 'admin')`,
+        `SELECT r.name, g.all_actions,
+                COALESCE(array_agg(pa.action ORDER BY pa.position)
+                         FILTER (WHERE pa.id IS NOT NULL), '{}') AS actions
+           FROM grants g
+           JOIN roles r ON r.id = g.role_id
+           LEFT JOIN grant_actions ga ON ga.grant_id = g.id
+           LEFT JOIN permission_actions pa ON pa.id = ga.permission_action_id
+          WHERE g.permission_id = $1 AND r.name IN ('user', 'admin')
+          GROUP BY r.name, g.id, g.all_actions`,
         [permissionId],
       );
       return Object.fromEntries(grants.map((g) => [g.name, g]));
@@ -665,6 +673,8 @@ describe('File transformations foundation (e2e)', () => {
       );
       expect(byRole.user.all_actions).toBe(false);
       expect(byRole.admin.all_actions).toBe(true);
+      // An all-actions grant stores no action rows.
+      expect(byRole.admin.actions).toEqual([]);
     };
 
     it('registers the five actions; the user role gets convert, history and download, admin everything', async () => {
@@ -687,7 +697,14 @@ describe('File transformations foundation (e2e)', () => {
       type Grant = { role_id: string; all_actions: boolean; actions: string[] };
       const grantsOf = (permissionId: string): Promise<Grant[]> =>
         app.db.query(
-          'SELECT role_id, all_actions, actions FROM role_grants WHERE permission_id = $1',
+          `SELECT g.role_id, g.all_actions,
+                  COALESCE(array_agg(pa.action ORDER BY pa.position)
+                           FILTER (WHERE pa.id IS NOT NULL), '{}') AS actions
+             FROM grants g
+             LEFT JOIN grant_actions ga ON ga.grant_id = g.id
+             LEFT JOIN permission_actions pa ON pa.id = ga.permission_action_id
+            WHERE g.permission_id = $1
+            GROUP BY g.id`,
           [permissionId],
         );
       const snapshot = await grantsOf(original.id);
@@ -695,7 +712,7 @@ describe('File transformations foundation (e2e)', () => {
       try {
         // The permission exists: a removed grant stays removed.
         await app.db.query(
-          `DELETE FROM role_grants WHERE permission_id = $1
+          `DELETE FROM grants WHERE permission_id = $1
              AND role_id = (SELECT id FROM roles WHERE name = 'admin')`,
           [original.id],
         );
@@ -705,7 +722,7 @@ describe('File transformations foundation (e2e)', () => {
         expect(await grantsOf(original.id)).toHaveLength(withoutAdmin);
 
         // Back to the state before the first setup, then run it for real.
-        await app.db.query('DELETE FROM role_grants WHERE permission_id = $1', [
+        await app.db.query('DELETE FROM grants WHERE permission_id = $1', [
           original.id,
         ]);
         await app.db.query('DELETE FROM permissions WHERE id = $1', [
@@ -721,32 +738,33 @@ describe('File transformations foundation (e2e)', () => {
         const current = await permissionRow();
         if (!current) {
           await app.db.query(
-            `INSERT INTO permissions (id, name, actions) VALUES ($1, 'transformations', $2::varchar[])`,
-            [original.id, original.actions],
+            `INSERT INTO permissions (id, name) VALUES ($1, 'transformations')`,
+            [original.id],
           );
         } else if (current.id !== original.id) {
-          await app.db.query(
-            'DELETE FROM role_grants WHERE permission_id = $1',
-            [current.id],
-          );
+          await app.db.query('DELETE FROM grants WHERE permission_id = $1', [
+            current.id,
+          ]);
           await app.db.query('DELETE FROM permissions WHERE id = $1', [
             current.id,
           ]);
           await app.db.query(
-            `INSERT INTO permissions (id, name, actions) VALUES ($1, 'transformations', $2::varchar[])`,
-            [original.id, original.actions],
-          );
-        } else {
-          await app.db.query(
-            'DELETE FROM role_grants WHERE permission_id = $1',
+            `INSERT INTO permissions (id, name) VALUES ($1, 'transformations')`,
             [original.id],
           );
+        } else {
+          await app.db.query('DELETE FROM grants WHERE permission_id = $1', [
+            original.id,
+          ]);
         }
+        // Its action rows go with it (ON DELETE CASCADE), so put them back too.
+        await ensurePermission(app.db, 'transformations', original.actions);
         for (const grant of snapshot) {
-          await app.db.query(
-            `INSERT INTO role_grants (role_id, permission_id, all_actions, actions)
-             VALUES ($1, $2, $3, $4::varchar[])`,
-            [grant.role_id, original.id, grant.all_actions, grant.actions],
+          await insertGrant(
+            app.db,
+            grant.role_id,
+            'transformations',
+            grant.all_actions ? 'all' : grant.actions,
           );
         }
         await bump();

@@ -16,6 +16,7 @@ import { AppModule } from '../src/core/app/app.module';
 import { ConfigService } from '../src/core/config/config.service';
 import { MailService } from '../src/modules/auth/services/mail.service';
 import { TokenService } from '../src/modules/auth/services/token.service';
+import { ensurePermission, insertGrant } from './support/rbac-sql';
 
 // Must not start with "e2e-": auth-registration.e2e-spec.ts deletes 'e2e-%' users in parallel.
 const PREFIX = 'rbac-spec';
@@ -110,20 +111,13 @@ describe('RBAC admin API (e2e)', () => {
     app = await createApp();
 
     // An admin that holds rbac@manage through its own role, independent of bootstrap.
-    await app.db.query(
-      `INSERT INTO permissions (name, actions) VALUES ('rbac', '{manage}')
-       ON CONFLICT (name) DO NOTHING`,
-    );
+    await ensurePermission(app.db, 'rbac', ['manage']);
     const roles: { id: string }[] = await app.db.query(
       `INSERT INTO roles (name) VALUES ($1) RETURNING id`,
       [unique('admin')],
     );
     adminRoleId = roles[0].id;
-    await app.db.query(
-      `INSERT INTO role_grants (role_id, permission_id, all_actions)
-       SELECT $1, id, true FROM permissions WHERE name = 'rbac'`,
-      [adminRoleId],
-    );
+    await insertGrant(app.db, adminRoleId, 'rbac', 'all');
     adminId = await createUser('admin');
     plainUserId = await createUser('plain');
     await app.db.query(
@@ -139,7 +133,7 @@ describe('RBAC admin API (e2e)', () => {
          (SELECT id FROM users WHERE email LIKE '${PREFIX}-%${DOMAIN}')`,
     );
     await app.db.query(
-      `DELETE FROM role_grants WHERE role_id IN
+      `DELETE FROM grants WHERE role_id IN
          (SELECT id FROM roles WHERE name LIKE '${PREFIX}-%')
          OR permission_id IN (SELECT id FROM permissions WHERE name LIKE '${PREFIX}-%')`,
     );
@@ -342,6 +336,301 @@ describe('RBAC admin API (e2e)', () => {
         '/api/admin/rbac/roles/00000000-0000-4000-8000-000000000000',
       );
       expect(unknown.statusCode).toBe(404);
+    });
+  });
+
+  describe('normalized action storage', () => {
+    const PG_UNIQUE_VIOLATION = '23505';
+    const PG_FOREIGN_KEY_VIOLATION = '23503';
+    const PG_RESTRICT_VIOLATION = '23001';
+
+    const sqlErrorCode = async (sql: string, params: unknown[]) => {
+      try {
+        await app.db.query(sql, params);
+      } catch (error) {
+        return (error as { code?: string }).code;
+      }
+      return undefined;
+    };
+    interface Created {
+      id: string;
+      name: string;
+      actions: string[];
+    }
+    const create = async (path: string, payload: object) => {
+      const res = await asAdmin('POST', `/api/admin/rbac/${path}`, payload);
+      expect(res.statusCode).toBe(201);
+      return res.json<Created>();
+    };
+    const permissionRows = async (permissionId: string) => {
+      const rows: { action: string; position: number }[] = await app.db.query(
+        `SELECT action, position FROM permission_actions
+          WHERE permission_id = $1 ORDER BY position`,
+        [permissionId],
+      );
+      return rows;
+    };
+    const grantRows = async (grantId: string) => {
+      const rows: { action: string; permission_id: string }[] =
+        await app.db.query(
+          `SELECT pa.action, pa.permission_id
+             FROM grant_actions ga
+             JOIN permission_actions pa ON pa.id = ga.permission_action_id
+            WHERE ga.grant_id = $1 ORDER BY pa.position`,
+          [grantId],
+        );
+      return rows;
+    };
+
+    it('stores permission actions as rows in request order and syncs them on update', async () => {
+      const permission = await create('permissions', {
+        name: unique('perm'),
+        actions: ['update', 'read', 'list'],
+      });
+      expect(await permissionRows(permission.id)).toEqual([
+        { action: 'update', position: 0 },
+        { action: 'read', position: 1 },
+        { action: 'list', position: 2 },
+      ]);
+
+      const idsBefore: { action: string; id: string }[] = await app.db.query(
+        'SELECT action, id FROM permission_actions WHERE permission_id = $1',
+        [permission.id],
+      );
+      const updated = await asAdmin(
+        'PUT',
+        `/api/admin/rbac/permissions/${permission.id}`,
+        { name: permission.name, actions: ['list', 'read', 'delete'] },
+      );
+      expect(updated.statusCode).toBe(200);
+      expect(updated.json().actions).toEqual(['list', 'read', 'delete']);
+      expect(await permissionRows(permission.id)).toEqual([
+        { action: 'list', position: 0 },
+        { action: 'read', position: 1 },
+        { action: 'delete', position: 2 },
+      ]);
+      // Kept actions stay the same rows.
+      const idsAfter: { action: string; id: string }[] = await app.db.query(
+        'SELECT action, id FROM permission_actions WHERE permission_id = $1',
+        [permission.id],
+      );
+      for (const kept of ['list', 'read']) {
+        expect(idsAfter.find((r) => r.action === kept)?.id).toBe(
+          idsBefore.find((r) => r.action === kept)?.id,
+        );
+      }
+
+      const listed = await asAdmin('GET', '/api/admin/rbac/permissions');
+      expect(
+        listed.json().find((p: { id: string }) => p.id === permission.id)
+          .actions,
+      ).toEqual(['list', 'read', 'delete']);
+
+      const deleted = await asAdmin(
+        'DELETE',
+        `/api/admin/rbac/permissions/${permission.id}`,
+      );
+      expect(deleted.statusCode).toBe(204);
+      // ON DELETE CASCADE removes the action rows.
+      expect(await permissionRows(permission.id)).toEqual([]);
+    });
+
+    it('stores explicit grant actions as rows and nothing for all-actions grants', async () => {
+      const permission = await create('permissions', {
+        name: unique('perm'),
+        actions: ['read', 'update', 'delete'],
+      });
+      const explicitRole = await create('roles', { name: unique('explicit') });
+      const allRole = await create('roles', { name: unique('all') });
+
+      const explicit = await create('grants', {
+        roleId: explicitRole.id,
+        permissionId: permission.id,
+        actions: ['delete', 'read'],
+      });
+      const all = await create('grants', {
+        roleId: allRole.id,
+        permissionId: permission.id,
+      });
+
+      expect(explicit.actions).toEqual(['read', 'delete']);
+      expect(await grantRows(explicit.id)).toEqual([
+        { action: 'read', permission_id: permission.id },
+        { action: 'delete', permission_id: permission.id },
+      ]);
+      expect(await grantRows(all.id)).toEqual([]);
+      const flags: { all_actions: boolean }[] = await app.db.query(
+        'SELECT all_actions FROM grants WHERE id = $1',
+        [all.id],
+      );
+      expect(flags[0].all_actions).toBe(true);
+
+      // Replacing the grant swaps its rows; all-actions drops them.
+      const replaced = await asAdmin(
+        'PUT',
+        `/api/admin/rbac/grants/${explicit.id}`,
+        {
+          roleId: explicitRole.id,
+          permissionId: permission.id,
+          actions: ['update'],
+        },
+      );
+      expect(replaced.statusCode).toBe(200);
+      expect(await grantRows(explicit.id)).toEqual([
+        { action: 'update', permission_id: permission.id },
+      ]);
+      const toAll = await asAdmin(
+        'PUT',
+        `/api/admin/rbac/grants/${explicit.id}`,
+        { roleId: explicitRole.id, permissionId: permission.id },
+      );
+      expect(toAll.json()).toMatchObject({
+        allActions: true,
+        actions: ['read', 'update', 'delete'],
+      });
+      expect(await grantRows(explicit.id)).toEqual([]);
+
+      // An explicit action cannot be removed from the permission while used.
+      await asAdmin('PUT', `/api/admin/rbac/grants/${explicit.id}`, {
+        roleId: explicitRole.id,
+        permissionId: permission.id,
+        actions: ['update'],
+      });
+      const blocked = await asAdmin(
+        'PUT',
+        `/api/admin/rbac/permissions/${permission.id}`,
+        { name: permission.name, actions: ['read', 'delete'] },
+      );
+      expect(blocked.statusCode).toBe(409);
+      expect(await permissionRows(permission.id)).toHaveLength(3);
+
+      // Deleting a grant removes its rows but keeps the permission's actions.
+      expect(
+        (await asAdmin('DELETE', `/api/admin/rbac/grants/${explicit.id}`))
+          .statusCode,
+      ).toBe(204);
+      expect(await grantRows(explicit.id)).toEqual([]);
+      expect(await permissionRows(permission.id)).toHaveLength(3);
+
+      await asAdmin('DELETE', `/api/admin/rbac/grants/${all.id}`);
+      await asAdmin('DELETE', `/api/admin/rbac/permissions/${permission.id}`);
+    });
+
+    it('enforces foreign keys and uniqueness in the database', async () => {
+      const permission = await create('permissions', {
+        name: unique('perm'),
+        actions: ['read'],
+      });
+      const role = await create('roles', { name: unique('fk') });
+      const grant = await create('grants', {
+        roleId: role.id,
+        permissionId: permission.id,
+        actions: ['read'],
+      });
+      const ghost = '00000000-0000-4000-8000-000000000000';
+      const actionId: { id: string }[] = await app.db.query(
+        'SELECT id FROM permission_actions WHERE permission_id = $1',
+        [permission.id],
+      );
+
+      // permission_actions: unique per permission, permission must exist.
+      expect(
+        await sqlErrorCode(
+          `INSERT INTO permission_actions (permission_id, action) VALUES ($1, 'read')`,
+          [permission.id],
+        ),
+      ).toBe(PG_UNIQUE_VIOLATION);
+      expect(
+        await sqlErrorCode(
+          `INSERT INTO permission_actions (permission_id, action) VALUES ($1, 'read')`,
+          [ghost],
+        ),
+      ).toBe(PG_FOREIGN_KEY_VIOLATION);
+
+      // grant_actions: both sides must exist and a pair is stored once.
+      expect(
+        await sqlErrorCode(
+          'INSERT INTO grant_actions (grant_id, permission_action_id) VALUES ($1, $2)',
+          [grant.id, ghost],
+        ),
+      ).toBe(PG_FOREIGN_KEY_VIOLATION);
+      expect(
+        await sqlErrorCode(
+          'INSERT INTO grant_actions (grant_id, permission_action_id) VALUES ($1, $2)',
+          [ghost, actionId[0].id],
+        ),
+      ).toBe(PG_FOREIGN_KEY_VIOLATION);
+      expect(
+        await sqlErrorCode(
+          'INSERT INTO grant_actions (grant_id, permission_action_id) VALUES ($1, $2)',
+          [grant.id, actionId[0].id],
+        ),
+      ).toBe(PG_UNIQUE_VIOLATION);
+
+      // grants: one per role-permission pair; the permission cannot be deleted under it.
+      expect(
+        await sqlErrorCode(
+          'INSERT INTO grants (role_id, permission_id) VALUES ($1, $2)',
+          [role.id, permission.id],
+        ),
+      ).toBe(PG_UNIQUE_VIOLATION);
+      expect(
+        await sqlErrorCode('DELETE FROM permissions WHERE id = $1', [
+          permission.id,
+        ]),
+      ).toBe(PG_RESTRICT_VIOLATION);
+
+      await asAdmin('DELETE', `/api/admin/rbac/grants/${grant.id}`);
+      await asAdmin('DELETE', `/api/admin/rbac/permissions/${permission.id}`);
+    });
+
+    it('authorizes through grant_actions: explicit actions only, all-actions follow the permission', async () => {
+      await ensurePermission(app.db, 'rbac', ['manage']);
+      const manager = await createUser('explicit-mgr');
+      const role = await create('roles', { name: unique('explicit-mgr') });
+      const none = await createUser('no-grant');
+      const noGrantRole = await create('roles', { name: unique('no-grant') });
+      const other = await create('permissions', {
+        name: unique('other'),
+        actions: ['manage'],
+      });
+      // Same action name on another permission must not open rbac.
+      const foreign = await create('grants', {
+        roleId: noGrantRole.id,
+        permissionId: other.id,
+        actions: ['manage'],
+      });
+      const explicit = await insertGrant(app.db, role.id, 'rbac', ['manage']);
+      await app.db.query(
+        'INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2), ($3, $4)',
+        [manager, role.id, none, noGrantRole.id],
+      );
+      await bumpVersion();
+
+      const allowed = await call('GET', '/api/admin/rbac/roles', {
+        user: manager,
+      });
+      expect(allowed.statusCode).toBe(200);
+      const denied = await call('GET', '/api/admin/rbac/roles', { user: none });
+      expect(denied.statusCode).toBe(403);
+
+      // Dropping the row removes the access once the policy version moves.
+      await app.db.query('DELETE FROM grant_actions WHERE grant_id = $1', [
+        explicit,
+      ]);
+      await bumpVersion();
+      const revoked = await call('GET', '/api/admin/rbac/roles', {
+        user: manager,
+      });
+      expect(revoked.statusCode).toBe(403);
+
+      await app.db.query('DELETE FROM user_roles WHERE user_id IN ($1, $2)', [
+        manager,
+        none,
+      ]);
+      await app.db.query('DELETE FROM grants WHERE id = $1', [explicit]);
+      await asAdmin('DELETE', `/api/admin/rbac/grants/${foreign.id}`);
+      await asAdmin('DELETE', `/api/admin/rbac/permissions/${other.id}`);
     });
   });
 

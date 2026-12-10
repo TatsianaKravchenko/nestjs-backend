@@ -16,10 +16,13 @@ export async function hasActiveManageHolder(
   const rows: unknown[] = await manager.query(
     `SELECT 1 FROM user_roles ur
        JOIN users u ON u.id = ur.user_id AND u.status = 'active'
-       JOIN role_grants g ON g.role_id = ur.role_id
+       JOIN grants g ON g.role_id = ur.role_id
        JOIN permissions p ON p.id = g.permission_id
-      WHERE p.name = $1 AND $2 = ANY (p.actions)
-        AND (g.all_actions OR $2 = ANY (g.actions))
+       JOIN permission_actions pa ON pa.permission_id = p.id AND pa.action = $2
+      WHERE p.name = $1
+        AND (g.all_actions OR EXISTS (
+              SELECT 1 FROM grant_actions ga
+               WHERE ga.grant_id = g.id AND ga.permission_action_id = pa.id))
         AND ($3::uuid IS NULL OR ur.user_id <> $3::uuid)
         AND ($4::uuid IS NULL OR ur.user_id = $4::uuid)
       LIMIT 1`,

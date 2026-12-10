@@ -1,19 +1,57 @@
 import { ServiceUnavailableException } from '@nestjs/common';
 
+import { GrantAction } from './entities/grant-action.entity';
+import { Grant } from './entities/grant.entity';
+import { PermissionAction } from './entities/permission-action.entity';
 import { Permission } from './entities/permission.entity';
 import { PolicyState } from './entities/policy-state.entity';
-import { RoleGrant } from './entities/role-grant.entity';
 import { UserRole } from './entities/user-role.entity';
 import { PolicySnapshotService } from './policy-snapshot.service';
 
+/** The policy as written in the tests; `rows` turns it into the stored rows. */
 interface Policy {
   version: number;
-  permissions: Pick<Permission, 'id' | 'name' | 'actions'>[];
-  grants: Pick<
-    RoleGrant,
-    'roleId' | 'permissionId' | 'allActions' | 'actions'
-  >[];
+  permissions: (Pick<Permission, 'id' | 'name'> & { actions: string[] })[];
+  grants: (Pick<Grant, 'roleId' | 'permissionId' | 'allActions'> & {
+    actions: string[];
+  })[];
   userRoles: Pick<UserRole, 'userId' | 'roleId'>[];
+  /** Extra stored rows, to test data the policy shape cannot express. */
+  extraGrantActions?: Pick<GrantAction, 'grantId' | 'permissionActionId'>[];
+}
+
+const paId = (permissionId: string, action: string) =>
+  `${permissionId}/${action}`;
+const grantId = (g: { roleId: string; permissionId: string }) =>
+  `${g.roleId}/${g.permissionId}`;
+
+/** The normalized tables: permission_actions, grants and grant_actions. */
+function rows(policy: Policy) {
+  return {
+    permissionActions: policy.permissions.flatMap((p) =>
+      p.actions.map((action, position) => ({
+        id: paId(p.id, action),
+        permissionId: p.id,
+        action,
+        position,
+      })),
+    ) as PermissionAction[],
+    grants: policy.grants.map((g) => ({
+      id: grantId(g),
+      roleId: g.roleId,
+      permissionId: g.permissionId,
+      allActions: g.allActions,
+    })) as Grant[],
+    grantActions: [
+      ...policy.grants.flatMap((g) =>
+        g.actions.map((action) => ({
+          grantId: grantId(g),
+          permissionActionId: paId(g.permissionId, action),
+        })),
+      ),
+      ...(policy.extraGrantActions ?? []),
+    ] as GrantAction[],
+  };
 }
 
 /** users: read/update/delete; rbac: manage. */
@@ -65,7 +103,11 @@ function build(policy: Policy = basePolicy()) {
       if (state.loadFails) return Promise.reject(new Error('load failed'));
       if (entity === Permission)
         return Promise.resolve(state.policy.permissions);
-      if (entity === RoleGrant) return Promise.resolve(state.policy.grants);
+      if (entity === PermissionAction)
+        return Promise.resolve(rows(state.policy).permissionActions);
+      if (entity === Grant) return Promise.resolve(rows(state.policy).grants);
+      if (entity === GrantAction)
+        return Promise.resolve(rows(state.policy).grantActions);
       return Promise.resolve(state.policy.userRoles);
     }),
   };
@@ -226,7 +268,7 @@ describe('PolicySnapshotService versioning', () => {
     await service.authorize('alice', 'users', 'read');
 
     expect(service.version).toBe(5);
-    expect(manager.find).toHaveBeenCalledTimes(3); // one load = 3 queries
+    expect(manager.find).toHaveBeenCalledTimes(5); // one load = 5 queries
   });
 
   it('shares one load between concurrent reloads', async () => {
@@ -303,6 +345,39 @@ describe('PolicySnapshotService unavailability', () => {
     await expect(service.authorize('alice', 'ghost', 'read')).resolves.toBe(
       false,
     );
+  });
+
+  it('ignores grant action rows that point to an unknown permission action', async () => {
+    const policy = basePolicy();
+    policy.extraGrantActions = [
+      { grantId: 'writer/p-users', permissionActionId: 'p-users/ghost' },
+    ];
+    const { service } = build(policy);
+
+    await expect(service.authorize('bob', 'users', 'update')).resolves.toBe(
+      true,
+    );
+    await expect(service.authorize('bob', 'users', 'ghost')).resolves.toBe(
+      false,
+    );
+  });
+
+  it('gives an explicit grant without action rows no access', async () => {
+    const policy = basePolicy();
+    policy.grants.push({
+      roleId: 'empty',
+      permissionId: 'p-users',
+      allActions: false,
+      actions: [],
+    });
+    policy.userRoles.push({ userId: 'carol', roleId: 'empty' });
+    const { service } = build(policy);
+
+    for (const action of ['read', 'update', 'delete']) {
+      await expect(service.authorize('carol', 'users', action)).resolves.toBe(
+        false,
+      );
+    }
   });
 
   it('answers 503 when the version row is missing', async () => {

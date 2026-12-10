@@ -2,7 +2,6 @@ import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 
 import { Permission } from '@/modules/rbac/entities/permission.entity';
-import { RoleGrant } from '@/modules/rbac/entities/role-grant.entity';
 import { Role } from '@/modules/rbac/entities/role.entity';
 import { PolicySnapshotService } from '@/modules/rbac/policy-snapshot.service';
 import {
@@ -10,6 +9,10 @@ import {
   lockPolicyVersion,
 } from '@/modules/rbac/policy-version';
 import { RbacBootstrapService } from '@/modules/rbac/rbac-bootstrap.service';
+import {
+  insertGrants,
+  insertPermissions,
+} from '@/modules/rbac/rbac-policy-writer';
 import {
   ADMIN_ROLE,
   DEFAULT_ROLE,
@@ -78,30 +81,20 @@ export class TransformationsPolicyService implements OnApplicationBootstrap {
       }
       const adminRole = await manager.findOneBy(Role, { name: ADMIN_ROLE });
 
-      const permission = await manager.save(
-        manager.create(Permission, {
+      const [permission] = await insertPermissions(manager, [
+        {
           name: TRANSFORMATIONS_PERMISSION,
           description: 'File transformations and their history',
           actions: TRANSFORMATIONS_ACTIONS,
-        }),
-      );
-      await manager.save(RoleGrant, [
-        manager.create(RoleGrant, {
+        },
+      ]);
+      await insertGrants(manager, [
+        {
           roleId: userRole.id,
-          permissionId: permission.id,
-          allActions: false,
+          permission,
           actions: TRANSFORMATIONS_USER_ACTIONS,
-        }),
-        ...(adminRole
-          ? [
-              manager.create(RoleGrant, {
-                roleId: adminRole.id,
-                permissionId: permission.id,
-                allActions: true,
-                actions: [],
-              }),
-            ]
-          : []),
+        },
+        ...(adminRole ? [{ roleId: adminRole.id, permission }] : []),
       ]);
 
       const policyVersion = await bumpPolicyVersion(manager);
