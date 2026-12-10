@@ -11,7 +11,6 @@ import {
 import { plainToInstance } from 'class-transformer';
 import { validateSync } from 'class-validator';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { Readable } from 'stream';
 
 import {
   invalidRequest,
@@ -24,7 +23,12 @@ import {
 } from '@/modules/rbac/rbac.constants';
 import { RequirePermission } from '@/modules/rbac/rbac.decorators';
 import type { RbacRequest } from '@/modules/rbac/rbac.types';
-import { TransformationService } from '@/modules/transformations/services/transformation.service';
+import { TempStorageService } from '@/modules/transformations/services/temp-storage.service';
+import {
+  type ConvertResult,
+  TransformationService,
+} from '@/modules/transformations/services/transformation.service';
+import { clientAbortSignal } from '@/modules/transformations/utils/client-abort';
 
 import {
   ConvertFieldsDto,
@@ -56,6 +60,7 @@ export class ConvertController {
   constructor(
     private readonly transformations: TransformationService,
     private readonly converters: TextConvertersService,
+    private readonly temp: TempStorageService,
   ) {}
 
   @Get('formats')
@@ -114,36 +119,43 @@ export class ConvertController {
       fields: raw,
       file,
       violation,
-    } = await readUpload(request, this.converters.maxInputBytes);
-    if (file.truncated) {
-      throw payloadTooLarge('The file exceeds the size limit');
-    }
-    const source = detectSource(file.filename, file.mimetype);
-    if (violation) {
-      // The file was read, so the attempt is recorded: as an error, never as
-      // a success.
-      await this.transformations.rejectAttempt(
-        {
-          requestId,
-          userId,
-          sourceFormat: source,
-          targetFormat: raw['targetFormat'] ?? '',
-          inputSize: file.data.length,
-          startedAt,
-        },
-        'invalid_input',
-      );
-    }
-    const fields = this.parseFields(raw, source);
+    } = await readUpload(request, this.converters.maxInputBytes, this.temp);
+    let result: ConvertResult;
+    try {
+      if (file.truncated) {
+        throw payloadTooLarge('The file exceeds the size limit');
+      }
+      const source = detectSource(file.filename, file.mimetype);
+      if (violation) {
+        // The file was read, so the attempt is recorded: as an error, never as
+        // a success.
+        await this.transformations.rejectAttempt(
+          {
+            requestId,
+            userId,
+            sourceFormat: source,
+            targetFormat: raw['targetFormat'] ?? '',
+            inputSize: file.size,
+            startedAt,
+          },
+          'invalid_input',
+        );
+      }
+      const fields = this.parseFields(raw, source);
 
-    const result = await this.transformations.convert({
-      requestId,
-      userId,
-      sourceFormat: source,
-      targetFormat: fields.targetFormat,
-      input: Readable.from([file.data]),
-      save: fields.save === 'true',
-    });
+      result = await this.transformations.convert({
+        requestId,
+        userId,
+        sourceFormat: source,
+        targetFormat: fields.targetFormat,
+        input: file.open(),
+        signal: clientAbortSignal(reply),
+        save: fields.save === 'true',
+      });
+    } finally {
+      // The pipeline has copied the input by now (or the request was refused).
+      await file.dispose();
+    }
 
     void reply
       .status(200)

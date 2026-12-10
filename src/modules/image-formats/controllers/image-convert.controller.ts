@@ -11,7 +11,6 @@ import {
 import { plainToInstance } from 'class-transformer';
 import { validateSync } from 'class-validator';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { Readable } from 'stream';
 
 import {
   invalidRequest,
@@ -25,7 +24,12 @@ import {
 import { RequirePermission } from '@/modules/rbac/rbac.decorators';
 import type { RbacRequest } from '@/modules/rbac/rbac.types';
 import { TransformationType } from '@/modules/transformations/entities/transformation.entity';
-import { TransformationService } from '@/modules/transformations/services/transformation.service';
+import { TempStorageService } from '@/modules/transformations/services/temp-storage.service';
+import {
+  type ConvertResult,
+  TransformationService,
+} from '@/modules/transformations/services/transformation.service';
+import { clientAbortSignal } from '@/modules/transformations/utils/client-abort';
 import { normalizeFormat } from '@/modules/transformations/utils/formats';
 
 import {
@@ -65,6 +69,7 @@ export class ImageConvertController {
   constructor(
     private readonly transformations: TransformationService,
     private readonly converters: ImageConvertersService,
+    private readonly temp: TempStorageService,
   ) {}
 
   @Get('formats')
@@ -120,43 +125,54 @@ export class ImageConvertController {
       fields: raw,
       file,
       violation,
-    } = await readImageUpload(request, this.converters.maxInputBytes);
-    if (file.truncated) {
-      throw payloadTooLarge('The file exceeds the size limit');
-    }
-    const source = detectImageSource(file.filename, file.mimetype);
-    if (violation) {
-      await this.transformations.rejectAttempt(
-        {
-          requestId,
-          userId,
-          sourceFormat: source,
-          targetFormat: raw['targetFormat'] ?? '',
-          inputSize: file.data.length,
-          startedAt,
-          type: TransformationType.IMAGE,
-        },
-        'invalid_input',
-      );
-    }
-    const fields = this.parseFields(raw);
-    const target = normalizeFormat(fields.targetFormat);
+    } = await readImageUpload(
+      request,
+      this.converters.maxInputBytes,
+      this.temp,
+    );
+    let result: ConvertResult;
+    try {
+      if (file.truncated) {
+        throw payloadTooLarge('The file exceeds the size limit');
+      }
+      const source = detectImageSource(file.filename, file.mimetype);
+      if (violation) {
+        await this.transformations.rejectAttempt(
+          {
+            requestId,
+            userId,
+            sourceFormat: source,
+            targetFormat: raw['targetFormat'] ?? '',
+            inputSize: file.size,
+            startedAt,
+            type: TransformationType.IMAGE,
+          },
+          'invalid_input',
+        );
+      }
+      const fields = this.parseFields(raw);
+      const target = normalizeFormat(fields.targetFormat);
 
-    // An unsupported pair (raster -> svg, same format) is a 415 from the
-    // pipeline; options are only meaningful, and checked, for a real direction.
-    const params = this.converters.isSupported(source, target)
-      ? parseImageOptions(fields.options, source, target)
-      : {};
+      // An unsupported pair (raster -> svg, same format) is a 415 from the
+      // pipeline; options are only meaningful, and checked, for a real direction.
+      const params = this.converters.isSupported(source, target)
+        ? parseImageOptions(fields.options, source, target)
+        : {};
 
-    const result = await this.transformations.convert({
-      requestId,
-      userId,
-      sourceFormat: source,
-      targetFormat: target,
-      params,
-      input: Readable.from([file.data]),
-      save: fields.save === 'true',
-    });
+      result = await this.transformations.convert({
+        requestId,
+        userId,
+        sourceFormat: source,
+        targetFormat: target,
+        params,
+        input: file.open(),
+        signal: clientAbortSignal(reply),
+        save: fields.save === 'true',
+      });
+    } finally {
+      // The pipeline has copied the input by now (or the request was refused).
+      await file.dispose();
+    }
 
     void reply
       .status(200)

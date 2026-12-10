@@ -1,9 +1,21 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment */
 import type { HttpException } from '@nestjs/common';
 import type { FastifyRequest } from 'fastify';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { Readable } from 'stream';
 
+import { TempStorageService } from '@/modules/transformations/services/temp-storage.service';
+
 import { detectImageSource, readImageUpload } from './image-upload';
+
+const temp = new TempStorageService({
+  get: (key: string) =>
+    ({
+      TRANSFORM_TEMP_DIR: join(tmpdir(), 'image-upload-spec'),
+      TRANSFORM_TEMP_SWEEP_MAX_AGE_MS: 3600000,
+    })[key],
+} as never);
 
 describe('detectImageSource', () => {
   it.each([
@@ -65,7 +77,7 @@ describe('readImageUpload', () => {
       ),
     } as unknown as FastifyRequest;
 
-    const upload = await readImageUpload(request, 100);
+    const upload = await readImageUpload(request, 100, temp);
 
     expect(upload.violation).toBe(false);
     expect(upload.fields).toEqual({
@@ -73,7 +85,8 @@ describe('readImageUpload', () => {
       options: '{"width":9}',
       save: 'true',
     });
-    expect(upload.file.data.toString()).toBe('<svg/>');
+    expect(upload.file.size).toBe(6);
+    await upload.file.dispose();
     expect(request.parts).toHaveBeenCalledWith({
       limits: expect.objectContaining({ fileSize: 101, fieldSize: 512 }),
     });
@@ -97,6 +110,6 @@ describe('readImageUpload', () => {
         ]),
     } as unknown as FastifyRequest;
 
-    expect((await readImageUpload(request, 100)).violation).toBe(true);
+    expect((await readImageUpload(request, 100, temp)).violation).toBe(true);
   });
 });

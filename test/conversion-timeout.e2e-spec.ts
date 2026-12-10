@@ -201,7 +201,8 @@ describe('Conversion timeout (e2e)', () => {
     {
       name: 'a text conversion',
       url: '/api/convert',
-      body: () => multipart({ targetFormat: 'json' }, 'a,b\n1,2\n', 'a.csv'),
+      // csv -> json is streamed on the main thread; yaml goes through the worker.
+      body: () => multipart({ targetFormat: 'yaml' }, 'a,b\n1,2\n', 'a.csv'),
       pool: () => textPool,
     },
     {

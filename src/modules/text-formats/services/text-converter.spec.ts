@@ -198,7 +198,7 @@ describe('TextConverter: failures', () => {
         ),
       ),
     };
-    const converter = new TextConverter('csv', 'json', LIMITS, stalled);
+    const converter = new TextConverter('csv', 'yaml', LIMITS, stalled);
     const request = {
       input: Readable.from([Buffer.from('a\n1\n')]),
       output: new Writable({ write: (_c, _e, cb) => cb() }),
@@ -231,7 +231,7 @@ describe('TextConverter: failures', () => {
   });
 
   it('fails when the output cannot be written', async () => {
-    const converter = new TextConverter('csv', 'json', LIMITS, RUNNER);
+    const converter = new TextConverter('csv', 'yaml', LIMITS, RUNNER);
     const output = new Writable({
       write(_chunk, _enc, cb) {
         cb(new Error('disk full'));

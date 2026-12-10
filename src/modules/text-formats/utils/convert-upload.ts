@@ -1,6 +1,7 @@
 import type { FastifyRequest } from 'fastify';
 
 import { unsupportedMediaType } from '@/modules/auth/errors/auth.errors';
+import type { TempStorageService } from '@/modules/transformations/services/temp-storage.service';
 import {
   readUpload as readMultipart,
   type Upload,
@@ -57,4 +58,6 @@ export type {
 export const readUpload = (
   request: FastifyRequest,
   maxInputBytes: number,
-): Promise<Upload> => readMultipart(request, maxInputBytes, CONVERT_FIELDS);
+  temp: Pick<TempStorageService, 'create'>,
+): Promise<Upload> =>
+  readMultipart(request, maxInputBytes, CONVERT_FIELDS, temp);

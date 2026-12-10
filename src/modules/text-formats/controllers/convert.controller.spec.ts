@@ -1,12 +1,24 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment */
 import { HttpException } from '@nestjs/common';
 import type { FastifyReply } from 'fastify';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { Readable } from 'stream';
+
+import { TempStorageService } from '@/modules/transformations/services/temp-storage.service';
 
 import type { TransformationService } from '@/modules/transformations/services/transformation.service';
 
 import type { TextConvertersService } from '../services/text-converters.service';
 import { ConvertController } from './convert.controller';
+
+const temp = new TempStorageService({
+  get: (key: string) =>
+    ({
+      TRANSFORM_TEMP_DIR: join(tmpdir(), 'convert-controller-spec'),
+      TRANSFORM_TEMP_SWEEP_MAX_AGE_MS: 3600000,
+    })[key],
+} as never);
 
 interface Sent {
   status?: number;
@@ -17,6 +29,7 @@ interface Sent {
 const reply = () => {
   const sent: Sent = { headers: {} };
   const chain = {
+    raw: { once: () => undefined, writableFinished: false },
     status: (code: number) => {
       sent.status = code;
       return chain;
@@ -99,6 +112,7 @@ const setup = (options: Options = {}) => {
       maxInputBytes: 100,
       formats: () => [{ source: 'csv', target: ['json'] }],
     } as unknown as TextConvertersService,
+    temp,
   );
   return { controller, request, convert, rejectAttempt, resultStream };
 };

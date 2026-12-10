@@ -16,6 +16,7 @@ import {
   type Converter,
   type ConverterErrorCode,
 } from './converter';
+import { ConversionLimiter } from './conversion-limiter.service';
 import { ConverterRegistry } from './converter.registry';
 import type { StagingStore } from './staging-store';
 import { TempStorageService } from './temp-storage.service';
@@ -76,6 +77,7 @@ describe('TransformationService', () => {
   let history: { record: jest.Mock };
   let audit: { info: jest.Mock; warn: jest.Mock; error: jest.Mock };
   let staging: { stage: jest.Mock; remove: jest.Mock };
+  let limiter: ConversionLimiter;
   let service: TransformationService;
 
   beforeEach(async () => {
@@ -95,12 +97,17 @@ describe('TransformationService', () => {
       stage: jest.fn().mockResolvedValue(undefined),
       remove: jest.fn().mockResolvedValue(true),
     };
+    limiter = new ConversionLimiter({
+      get: (key: string) =>
+        key === 'TRANSFORM_MAX_CONCURRENT_CONVERSIONS' ? 2 : undefined,
+    } as never);
     service = new TransformationService(
       registry,
       temp,
       history as unknown as TransformationHistoryService,
       audit as unknown as TransformationAuditService,
       staging as unknown as StagingStore,
+      limiter,
     );
   });
 
@@ -534,6 +541,162 @@ describe('TransformationService', () => {
       expect(error.getStatus()).toBe(504);
       expect(Date.now() - started).toBeLessThan(4000);
       await expectTempEmpty();
+    });
+  });
+
+  describe('concurrency limit', () => {
+    /** A converter that reports when it starts and finishes on command. */
+    function gated() {
+      const started: (() => void)[] = [];
+      let running = 0;
+      let peak = 0;
+      const finish: ((ok: boolean) => void)[] = [];
+      const conv = converter(
+        () =>
+          new Promise((resolve) => {
+            running += 1;
+            peak = Math.max(peak, running);
+            finish.push((ok) => {
+              running -= 1;
+              resolve(
+                ok
+                  ? {
+                      ok: true as const,
+                      contentType: 'application/json',
+                      extension: 'json',
+                      size: 0,
+                    }
+                  : { ok: false as const, code: 'invalid_input' as const },
+              );
+            });
+            started.forEach((notify) => notify());
+          }),
+        { limits: { ...limits, timeoutMs: 10_000 } },
+      );
+      const until = (count: number) =>
+        new Promise<void>((resolve) => {
+          const check = () => finish.length >= count && resolve();
+          started.push(check);
+          check();
+        });
+      return { conv, finish, until, peak: () => peak };
+    }
+
+    /** The converter writes one byte, so the result is not "empty". */
+    const withOutput = (conv: Converter): Converter => ({
+      ...conv,
+      convert: async (request) => {
+        request.output.write('x');
+        return conv.convert(request);
+      },
+    });
+
+    it('never runs more than the limit at once, and queues the rest', async () => {
+      const { conv, finish, until, peak } = gated();
+      registry.register(withOutput(conv));
+
+      const all = [1, 2, 3, 4].map(() =>
+        service.convert(command({ input: upload() })),
+      );
+      await until(2);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(finish).toHaveLength(2);
+      expect(limiter.active).toBe(2);
+      expect(limiter.waiting).toBe(2);
+
+      finish[0](true);
+      finish[1](true);
+      await until(4);
+      finish[2](true);
+      finish[3](true);
+      const results = await Promise.all(all);
+
+      expect(peak()).toBe(2);
+      expect(limiter.active).toBe(0);
+      expect(limiter.waiting).toBe(0);
+      results.forEach((result) => result.stream.destroy());
+    });
+
+    it('releases the permit when a conversion fails', async () => {
+      const { conv, finish, until } = gated();
+      registry.register(withOutput(conv));
+
+      const failing = rejection(service.convert(command()));
+      await until(1);
+      expect(limiter.active).toBe(1);
+      finish[0](false);
+
+      expect((await failing).getStatus()).toBe(400);
+      expect(limiter.active).toBe(0);
+    });
+
+    it('releases the permit when the conversion times out', async () => {
+      registry.register(
+        converter(() => new Promise(() => undefined), {
+          limits: { ...limits, timeoutMs: 30 },
+        }),
+      );
+
+      expect((await rejection(service.convert(command()))).getStatus()).toBe(
+        504,
+      );
+      expect(limiter.active).toBe(0);
+    });
+
+    it('504 when waiting for a permit outlasts the timeout, and the slots stay intact', async () => {
+      const { conv, finish, until } = gated();
+      registry.register(withOutput(conv));
+      // Same limiter, shorter deadline: this is the one that gives up waiting.
+      registry.register(
+        converter(() => Promise.reject(new Error('never runs')), {
+          source: 'xml',
+          limits: { ...limits, timeoutMs: 80 },
+        }),
+      );
+
+      const busy = [service.convert(command()), service.convert(command())];
+      await until(2);
+      const queued = await rejection(
+        service.convert(command({ sourceFormat: 'xml' })),
+      );
+
+      expect(queued.getStatus()).toBe(504);
+      expect(lastRecord()).toMatchObject({
+        status: TransformationStatus.ERROR,
+        errorCode: 'timeout',
+      });
+      expect(limiter.waiting).toBe(0);
+      expect(limiter.active).toBe(2);
+
+      finish[0](true);
+      finish[1](true);
+      (await Promise.all(busy)).forEach((result) => result.stream.destroy());
+      expect(limiter.active).toBe(0);
+      await expectTempEmpty();
+    });
+
+    it('a client that disconnects while queued is dropped without a permit', async () => {
+      const { conv, finish, until } = gated();
+      registry.register(withOutput(conv));
+
+      const busy = [service.convert(command()), service.convert(command())];
+      await until(2);
+      const gone = new AbortController();
+      const queued = rejection(
+        service.convert(command({ signal: gone.signal })),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(limiter.waiting).toBe(1);
+      gone.abort();
+
+      expect((await queued).getStatus()).toBe(504);
+      expect(limiter.waiting).toBe(0);
+      expect(limiter.active).toBe(2);
+
+      finish[0](true);
+      finish[1](true);
+      (await Promise.all(busy)).forEach((result) => result.stream.destroy());
+      expect(limiter.active).toBe(0);
     });
   });
 

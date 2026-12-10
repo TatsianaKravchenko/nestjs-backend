@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access */
+/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return */
 import {
   FastifyAdapter,
   NestFastifyApplication,
@@ -17,6 +17,7 @@ import {
 import { AppModule } from '../src/core/app/app.module';
 import { ConfigService } from '../src/core/config/config.service';
 import { applyGlobalPrefix, setupHttp } from '../src/core/http/http-setup';
+import { ConversionLimiter } from '../src/modules/transformations/services/conversion-limiter.service';
 import { ProblemDetailsExceptionFilter } from '../src/modules/auth/errors/problem-details-exception.filter';
 import { MailService } from '../src/modules/auth/services/mail.service';
 import { TokenService } from '../src/modules/auth/services/token.service';
@@ -24,6 +25,7 @@ import { TokenService } from '../src/modules/auth/services/token.service';
 const PREFIX = 'text-formats-spec';
 const DOMAIN = '@example.test';
 const MAX_INPUT = 2048;
+const MAX_CONCURRENT = 2;
 let counter = 0;
 const unique = (label: string) =>
   `${PREFIX}-${label}-${Date.now()}-${counter++}`;
@@ -131,6 +133,7 @@ describe('Text formats transformation (e2e)', () => {
     TRANSFORM_STORAGE_DIR: storageDir,
     PHOTO_STORAGE_DIR: join(storageDir, 'photos'),
     TRANSFORM_TEXT_MAX_INPUT_BYTES: String(MAX_INPUT),
+    TRANSFORM_MAX_CONCURRENT_CONVERSIONS: String(MAX_CONCURRENT),
   });
 
   const bump = () =>
@@ -559,6 +562,20 @@ describe('Text formats transformation (e2e)', () => {
       await expectTempEmpty();
     });
 
+    it('413 for a far larger upload, cut off mid-stream, no temp file left', async () => {
+      const userId = await createUser('huge');
+      const res = await convert(
+        userId,
+        upload('json', {
+          file: `a\n${'x'.repeat(2 * 1024 * 1024)}\n`,
+          filename: 'a.csv',
+          mime: 'text/csv',
+        }),
+      );
+      expect(res.statusCode).toBe(413);
+      await expectTempEmpty();
+    });
+
     it('accepts a file exactly at the limit', async () => {
       const userId = await createUser('limit');
       const body = `a\n${'x'.repeat(MAX_INPUT - 2)}`;
@@ -751,6 +768,118 @@ describe('Text formats transformation (e2e)', () => {
 
       expect(res.statusCode).toBe(415);
       expect(await history(userId)).toEqual([]);
+    });
+  });
+
+  describe('streaming and concurrency', () => {
+    it('csv -> json is streamed and equals the in-memory serialization', async () => {
+      const userId = await createUser('stream');
+      const rows = Array.from({ length: 60 }, (_, i) => ({
+        id: String(i),
+        name: `Имя-${i}`,
+        note: i % 7 === 0 ? 'with, comma' : 'plain "q"',
+      }));
+      const csv =
+        'id,name,note\n' +
+        rows
+          .map((r) => `${r.id},${r.name},"${r.note.replace(/"/g, '""')}"`)
+          .join('\r\n') +
+        '\n';
+      expect(Buffer.byteLength(csv)).toBeLessThan(MAX_INPUT);
+
+      const res = await convert(
+        userId,
+        upload('json', {
+          file: csv,
+          filename: 'rows.csv',
+          mime: 'text/csv',
+        }),
+      );
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toBe(`${JSON.stringify(rows, null, 2)}\n`);
+      expect(Number(res.headers['content-length'])).toBe(
+        Buffer.byteLength(res.body),
+      );
+      await expectTempEmpty();
+    });
+
+    it('csv -> json keeps the validation rules (400 invalid_input)', async () => {
+      const userId = await createUser('streambad');
+      for (const file of [
+        Buffer.from([0x61, 0x0a, 0xff, 0x0a]),
+        'a,a\n1,2\n',
+        'a,b\n1\n',
+      ]) {
+        const res = await convert(
+          userId,
+          upload('json', { file, filename: 'a.csv', mime: 'text/csv' }),
+        );
+        expect(res.statusCode).toBe(400);
+      }
+      await expectTempEmpty();
+    });
+
+    it('runs at most TRANSFORM_MAX_CONCURRENT_CONVERSIONS at once and releases every permit', async () => {
+      const userId = await createUser('parallel');
+      const limiter = app.get(ConversionLimiter, { strict: false });
+      expect(limiter.max).toBe(MAX_CONCURRENT);
+
+      let held = 0;
+      let peak = 0;
+      const acquire = limiter.acquire.bind(limiter);
+      const spy = jest
+        .spyOn(limiter, 'acquire')
+        .mockImplementation(async (options) => {
+          const release = await acquire(options);
+          if (!release) return release;
+          held += 1;
+          peak = Math.max(peak, held);
+          return () => {
+            held -= 1;
+            release();
+          };
+        });
+      try {
+        const responses = await Promise.all(
+          Array.from({ length: 8 }, (_, i) =>
+            convert(
+              userId,
+              upload(i % 2 === 0 ? 'yaml' : 'json', SAMPLE.rows.csv),
+            ),
+          ),
+        );
+        expect(responses.map((res) => res.statusCode)).toEqual(
+          Array(8).fill(200),
+        );
+      } finally {
+        spy.mockRestore();
+      }
+
+      expect(peak).toBeGreaterThan(0);
+      expect(peak).toBeLessThanOrEqual(MAX_CONCURRENT);
+      expect(limiter.active).toBe(0);
+      expect(limiter.waiting).toBe(0);
+      await expectTempEmpty();
+    });
+
+    it('releases the permit after a failed conversion', async () => {
+      const userId = await createUser('permitfail');
+      const limiter = app.get(ConversionLimiter, { strict: false });
+      for (let i = 0; i < MAX_CONCURRENT + 2; i++) {
+        const res = await convert(
+          userId,
+          upload('json', {
+            file: 'a,a\n1,2\n',
+            filename: 'a.csv',
+            mime: 'text/csv',
+          }),
+        );
+        expect(res.statusCode).toBe(400);
+      }
+      expect(limiter.active).toBe(0);
+      const ok = await convert(userId, upload('json', SAMPLE.rows.csv));
+      expect(ok.statusCode).toBe(200);
     });
   });
 });

@@ -125,6 +125,7 @@ export interface Config {
   TRANSFORM_WORKER_POOL_SIZE?: number;
   /** libvips threads used by sharp (process-wide). */
   TRANSFORM_SHARP_CONCURRENCY?: number;
+  TRANSFORM_MAX_CONCURRENT_CONVERSIONS?: number;
   /** Hard time limit of one text / image conversion, in milliseconds. */
   TRANSFORM_TEXT_TIMEOUT_MS?: number;
   TRANSFORM_IMAGE_TIMEOUT_MS?: number;

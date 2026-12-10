@@ -8,6 +8,7 @@ import {
 } from '@/modules/transformations/services/converter';
 import type { TaskRunner } from '@/modules/transformations/services/worker-pool';
 
+import { streamCsvToJson } from '../utils/csv-stream';
 import { readInput } from '../utils/text-codec';
 import {
   TEXT_FORMATS,
@@ -41,7 +42,9 @@ function checkAborted(signal: AbortSignal): void {
  * maintained libraries, but not on this thread: they are synchronous, so they
  * run in a worker (`runner`) that is terminated when the conversion's deadline
  * passes or the request is aborted. This class reads the input, hands it over
- * and writes the result.
+ * and writes the result. CSV to JSON is the exception: it is streamed record by
+ * record on this thread (asynchronously, in chunks), so it is not held in
+ * memory at all.
  */
 export class TextConverter implements Converter {
   readonly type = TransformationType.FILE;
@@ -54,6 +57,15 @@ export class TextConverter implements Converter {
   ) {}
 
   async convert(request: ConversionRequest): Promise<ConversionOutcome> {
+    if (this.source === 'csv' && this.target === 'json') {
+      // Rows pass through one at a time; nothing needs a worker or a full copy.
+      const size = await streamCsvToJson(
+        request.input,
+        request.output,
+        request.signal,
+      );
+      return { ok: true, size, ...TEXT_MEDIA.json };
+    }
     const deadline = Date.now() + this.limits.timeoutMs;
     const data = await readInput(request.input);
     checkAborted(request.signal);

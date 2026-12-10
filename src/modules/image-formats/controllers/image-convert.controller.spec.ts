@@ -1,11 +1,22 @@
 import { HttpException } from '@nestjs/common';
 import type { FastifyReply } from 'fastify';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { Readable } from 'stream';
 
+import { TempStorageService } from '@/modules/transformations/services/temp-storage.service';
 import type { TransformationService } from '@/modules/transformations/services/transformation.service';
 
 import type { ImageConvertersService } from '../services/image-converters.service';
 import { ImageConvertController } from './image-convert.controller';
+
+const temp = new TempStorageService({
+  get: (key: string) =>
+    ({
+      TRANSFORM_TEMP_DIR: join(tmpdir(), 'image-controller-spec'),
+      TRANSFORM_TEMP_SWEEP_MAX_AGE_MS: 3600000,
+    })[key],
+} as never);
 
 interface Sent {
   status?: number;
@@ -16,6 +27,7 @@ interface Sent {
 const reply = () => {
   const sent: Sent = { headers: {} };
   const chain = {
+    raw: { once: () => undefined, writableFinished: false },
     status: (code: number) => {
       sent.status = code;
       return chain;
@@ -97,6 +109,7 @@ const setup = (options: Options = {}) => {
       isSupported,
       formats: () => [{ source: 'png', target: ['jpeg'] }],
     } as unknown as ImageConvertersService,
+    temp,
   );
   return {
     controller,

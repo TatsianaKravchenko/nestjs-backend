@@ -231,6 +231,13 @@ export const configValidationSchema = Joi.object<Config>({
     .max(16)
     .optional()
     .default(2),
+  /** Conversions that may run at once on this instance; the rest wait (bounded by the timeout). */
+  TRANSFORM_MAX_CONCURRENT_CONVERSIONS: Joi.number()
+    .integer()
+    .min(1)
+    .max(64)
+    .optional()
+    .default(4),
   TRANSFORM_TEXT_TIMEOUT_MS: Joi.number()
     .integer()
     .min(100)

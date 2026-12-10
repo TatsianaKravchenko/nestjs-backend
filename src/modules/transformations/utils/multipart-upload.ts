@@ -1,18 +1,33 @@
+import { HttpException } from '@nestjs/common';
 import type { MultipartFile } from '@fastify/multipart';
 import type { FastifyRequest } from 'fastify';
+import { createReadStream, createWriteStream } from 'fs';
+import type { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
 
 import {
   invalidRequest,
   unsupportedMediaType,
 } from '@/modules/auth/errors/auth.errors';
 
+import {
+  TempStorageService,
+  type Workspace,
+} from '../services/temp-storage.service';
+import { ByteLimit, ByteLimitError } from './byte-limit';
+import { classifyInputError, toHttpException } from './transformation-errors';
+
 export interface UploadedFile {
   filename: string;
   mimetype: string;
-  /** The whole file, at most one byte over the input limit. */
-  data: Buffer;
-  /** The client sent more than the input limit. */
+  /** Bytes received; at most the input limit unless `truncated`. */
+  size: number;
+  /** The client sent more than the input limit (the temp file is gone). */
   truncated: boolean;
+  /** Reads the spooled file from disk. Not available when `truncated`. */
+  open(): Readable;
+  /** Removes the temp file. Safe to call repeatedly. */
+  dispose(): Promise<void>;
 }
 
 export interface Upload {
@@ -37,36 +52,69 @@ const LIMIT_CODES = new Set([
   'FST_FIELDS_LIMIT',
 ]);
 
-/** Buffers one file part; a file over the limit is reported, not thrown. */
-async function bufferFile(part: MultipartFile): Promise<UploadedFile> {
-  const chunks: Buffer[] = [];
+/**
+ * Streams one file part to a private temp file, counting bytes as they pass.
+ * Past the limit the copy stops at once and the temp file is removed: a file
+ * over the limit is reported, not thrown, and is never held in memory.
+ */
+async function spoolFile(
+  part: MultipartFile,
+  maxInputBytes: number,
+  temp: Pick<TempStorageService, 'create'>,
+): Promise<UploadedFile> {
+  let workspace: Workspace;
+  try {
+    workspace = await temp.create();
+  } catch {
+    part.file.resume();
+    throw toHttpException('temp_unavailable');
+  }
+  const counter = new ByteLimit(maxInputBytes, 'input_too_large');
   let truncated = false;
   try {
-    for await (const chunk of part.file) chunks.push(chunk as Buffer);
+    await pipeline(
+      part.file,
+      counter,
+      createWriteStream(workspace.inputPath, { flags: 'wx', mode: 0o600 }),
+    );
   } catch (error) {
-    if ((error as { code?: string }).code !== 'FST_REQ_FILE_TOO_LARGE') {
+    if (
+      !(error instanceof ByteLimitError) &&
+      (error as { code?: string }).code !== 'FST_REQ_FILE_TOO_LARGE'
+    ) {
+      await workspace.dispose();
+      // A file-system failure is the server's problem; the rest is a bad upload.
+      if (classifyInputError(error) === 'temp_unavailable') {
+        throw toHttpException('temp_unavailable');
+      }
       throw error;
     }
     truncated = true;
   }
+  truncated ||= part.file.truncated === true;
+  if (truncated) await workspace.dispose();
   return {
     filename: part.filename,
     mimetype: part.mimetype,
-    data: Buffer.concat(chunks),
-    truncated: truncated || part.file.truncated === true,
+    size: counter.bytes,
+    truncated,
+    open: () => createReadStream(workspace.inputPath),
+    dispose: () => workspace.dispose(),
   };
 }
 
 /**
  * Reads the whole multipart body, so the text fields and `file` work in any
- * order. The file is held in memory (at most the input limit) and handed to the
- * pipeline afterwards. The per-request limits replace the global ones (no text
+ * order. The file is streamed to a private temp file (never buffered in memory),
+ * stopping at the input limit, and handed to the pipeline afterwards; the caller
+ * must `dispose()` it. The per-request limits replace the global ones (no text
  * fields, 5 MiB), which belong to the photo upload.
  */
 export async function readUpload(
   request: FastifyRequest,
   maxInputBytes: number,
   allowedFields: readonly string[],
+  temp: Pick<TempStorageService, 'create'>,
   fieldSize = 256,
 ): Promise<Upload> {
   if (!request.isMultipart()) {
@@ -74,7 +122,7 @@ export async function readUpload(
   }
   const parts = request.parts({
     limits: {
-      // One byte more than the limit, so that the service sees "too large".
+      // One byte more than the limit, so that "too large" is seen as such.
       fileSize: maxInputBytes + 1,
       files: FILE_LIMIT,
       fields: FIELD_LIMIT,
@@ -108,12 +156,17 @@ export async function readUpload(
         violation = true;
         continue;
       }
-      file = await bufferFile(part);
+      file = await spoolFile(part, maxInputBytes, temp);
       // Nothing else matters for an oversized file: stop reading it.
       if (file.truncated) break;
     }
   } catch (error) {
+    if (error instanceof HttpException) {
+      await file?.dispose();
+      throw error;
+    }
     if (!LIMIT_CODES.has((error as { code?: string }).code ?? '')) {
+      await file?.dispose();
       throw invalidRequest('Malformed multipart body');
     }
     violation = true;

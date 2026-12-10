@@ -64,6 +64,23 @@ CLI uses `src/database/data-source.ts`. At runtime, Nest uses the DataSource fro
 | Database      | `DatabaseModule` |
 | Health Check  | `HealthModule`  |
 
+## File Conversions: Memory Model
+
+The conversion endpoints (`POST /convert`, `POST /images/convert`) bound memory like this:
+
+- **Uploads are streamed to disk.** The multipart file goes straight to a private temp file with the size cap enforced mid-stream (an oversized upload is cut off and its temp file removed); it is never held in memory.
+- **CSV to JSON is streamed** (`csv-parse` stream -> JSON writer) record by record with strict UTF-8 checks, so it needs only a few chunks of memory.
+- **Instance-wide concurrency limit.** `TRANSFORM_MAX_CONCURRENT_CONVERSIONS` (default 4) bounds the conversions running at once. Waiting requests give up after the conversion timeout or when the client disconnects (504, no permit leaked); the permit is always released.
+
+### Accepted deviation: bounded buffering for tree formats
+
+JSON, YAML, XML (and CSV directions that go through them) and images (PNG, JPEG, SVG) inherently need the whole document as an in-memory tree or pixel buffer, so they are **not** streamed end to end. This is an accepted deviation from pure streaming. Memory is bounded instead by:
+
+1. strict input size caps per format (`TRANSFORM_*_MAX_INPUT_BYTES`) and an output cap (50 MiB);
+2. the concurrency semaphore above (worst case is roughly the limit times the per-conversion footprint);
+3. worker-thread heap limits (a worker that runs out of memory fails its task, not the process);
+4. hard timeouts that terminate the worker.
+
 ## Adding a Module
 
 ```bash

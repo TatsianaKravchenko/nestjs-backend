@@ -33,6 +33,7 @@ import {
   type Converter,
   type ConverterParams,
 } from './converter';
+import { ConversionLimiter } from './conversion-limiter.service';
 import { ConverterRegistry } from './converter.registry';
 import { StagingStore } from './staging-store';
 import { TempStorageService, type Workspace } from './temp-storage.service';
@@ -63,6 +64,8 @@ export interface ConvertCommand {
   input: Readable;
   /** True when the HTTP layer cut the upload at its own limit (multipart `truncated`). */
   isTruncated?: () => boolean;
+  /** Aborted when the client disconnects; ends the wait for a conversion slot. */
+  signal?: AbortSignal;
   /** `save=true`: stage a copy for the background upload to permanent storage. */
   save?: boolean;
 }
@@ -138,6 +141,7 @@ export class TransformationService {
     private readonly history: TransformationHistoryService,
     private readonly audit: TransformationAuditService,
     private readonly staging: StagingStore,
+    private readonly limiter: ConversionLimiter,
   ) {}
 
   async convert(cmd: ConvertCommand): Promise<ConvertResult> {
@@ -173,7 +177,7 @@ export class TransformationService {
     let handedOver = false;
     try {
       const inputSize = await this.spool(ctx, converter, workspace);
-      const attempt = await this.attempt(converter, cmd, workspace);
+      const attempt = await this.limited(converter, cmd, workspace);
       const completedAt = new Date();
       const durationMs = Math.max(0, Math.round(performance.now() - t0));
 
@@ -333,6 +337,28 @@ export class TransformationService {
     }
     if (limit.bytes === 0) throw this.reject(ctx, 'invalid_input');
     return limit.bytes;
+  }
+
+  /**
+   * Waits for a conversion slot, runs the attempt, and always gives the slot
+   * back. Waiting is bounded by the conversion timeout and ends when the client
+   * disconnects; either is a `timeout` (504) without a slot ever being held.
+   */
+  private async limited(
+    converter: Converter,
+    cmd: ConvertCommand,
+    workspace: Workspace,
+  ): Promise<AttemptOutcome> {
+    const release = await this.limiter.acquire({
+      timeoutMs: converter.limits.timeoutMs,
+      signal: cmd.signal,
+    });
+    if (!release) return { ok: false, code: 'timeout' };
+    try {
+      return await this.attempt(converter, cmd, workspace);
+    } finally {
+      release();
+    }
   }
 
   /**

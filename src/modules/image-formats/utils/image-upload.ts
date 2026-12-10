@@ -1,6 +1,7 @@
 import type { FastifyRequest } from 'fastify';
 
 import { unsupportedMediaType } from '@/modules/auth/errors/auth.errors';
+import type { TempStorageService } from '@/modules/transformations/services/temp-storage.service';
 import {
   readUpload as readMultipart,
   type Upload,
@@ -59,10 +60,12 @@ export function detectImageSource(
 export const readImageUpload = (
   request: FastifyRequest,
   maxInputBytes: number,
+  temp: Pick<TempStorageService, 'create'>,
 ): Promise<Upload> =>
   readMultipart(
     request,
     maxInputBytes,
     IMAGE_CONVERT_FIELDS,
+    temp,
     OPTIONS_FIELD_MAX_LENGTH,
   );

@@ -24,20 +24,22 @@ function checkHeader(header: string[]): string[] {
 /**
  * RFC 4180 CSV with a mandatory header row. Every value stays a string (no
  * type casting, so `001` stays `001`) and every record must have as many fields
- * as the header.
+ * as the header. Shared by the in-memory and the streaming parser.
  */
+export const CSV_PARSE_OPTIONS = {
+  columns: checkHeader,
+  cast: false,
+  skip_empty_lines: true,
+  relax_column_count: false,
+  relax_quotes: false,
+  bom: false,
+  // Per record, not detected from the first line: mixed endings stay clean.
+  record_delimiter: ['\r\n', '\n'],
+};
+
 export function parseCsv(text: string): CsvRow[] {
   try {
-    return parse(text, {
-      columns: checkHeader,
-      cast: false,
-      skip_empty_lines: true,
-      relax_column_count: false,
-      relax_quotes: false,
-      bom: false,
-      // Per record, not detected from the first line: mixed endings stay clean.
-      record_delimiter: ['\r\n', '\n'],
-    });
+    return parse(text, CSV_PARSE_OPTIONS);
   } catch (error) {
     if (error instanceof ConverterFailure) throw error;
     throw new ConverterFailure('invalid_input');

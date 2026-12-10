@@ -17,6 +17,7 @@ import { Transformation } from './entities/transformation.entity';
 import { HistoryRateGuard } from './guards/history-rate.guard';
 import { TransformationsReadinessIndicator } from './health/transformations.health';
 import { HistoryQueryPipe } from './pipes/history-query.pipe';
+import { ConversionLimiter } from './services/conversion-limiter.service';
 import { ConverterRegistry } from './services/converter.registry';
 import { HistoryLimiter } from './services/history-limiter.service';
 import { HistoryRetentionWorker } from './services/history-retention.worker';
@@ -59,6 +60,7 @@ import { TransformationsPolicyService } from './services/transformations-policy.
   ],
   providers: [
     ConverterRegistry,
+    ConversionLimiter,
     TempStorageService,
     TransformationHistoryService,
     TransformationHistoryReader,
@@ -87,6 +89,7 @@ import { TransformationsPolicyService } from './services/transformations-policy.
   ],
   exports: [
     ConverterRegistry,
+    TempStorageService,
     TransformationService,
     TransformationsReadinessIndicator,
   ],
