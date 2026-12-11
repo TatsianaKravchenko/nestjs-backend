@@ -48,6 +48,22 @@ export interface ObjectStorage {
   read(key: string): Promise<StoredObject>;
   /** Never throws: a missing object is `not_found`, which callers treat as success. */
   delete(key: string): Promise<ObjectDeleteResult>;
+  /**
+   * Writes the file to the shared staging area (`pending/<key>`) where a saved
+   * result waits for the upload worker. Overwrites; any instance can later
+   * `promote` or `deleteStaged` it. Throws like `save`.
+   */
+  stage(key: string, sourcePath: string): Promise<void>;
+  /**
+   * Copies `pending/<key>` to the permanent `key` inside the store. Idempotent:
+   * when the staged copy is gone but the permanent object already exists (an
+   * earlier attempt finished the copy) it succeeds. Throws `ObjectNotFoundError`
+   * when neither exists, `StorageUnavailableError` or `StoragePermanentError`.
+   * The staged copy is left in place; remove it with `deleteStaged`.
+   */
+  promote(key: string): Promise<void>;
+  /** Like `delete`, for the staged copy. */
+  deleteStaged(key: string): Promise<ObjectDeleteResult>;
 }
 
 export const OBJECT_STORAGE = Symbol('OBJECT_STORAGE');

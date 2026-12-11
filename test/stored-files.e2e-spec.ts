@@ -23,9 +23,14 @@ import { ProblemDetailsExceptionFilter } from '../src/modules/auth/errors/proble
 import { MailService } from '../src/modules/auth/services/mail.service';
 import { TokenService } from '../src/modules/auth/services/token.service';
 import { LocalObjectStorage } from '../src/modules/transformations/services/local-object-storage';
+import { StoredFileCleaner } from '../src/modules/transformations/services/stored-file-cleaner';
+import { TransformationAuditService } from '../src/modules/transformations/services/transformation-audit.service';
 import { StagingStore } from '../src/modules/transformations/services/staging-store';
 import { StoredFileWorker } from '../src/modules/transformations/services/stored-file.worker';
-import { StorageUnavailableError } from '../src/modules/transformations/services/object-storage';
+import {
+  ObjectNotFoundError,
+  StorageUnavailableError,
+} from '../src/modules/transformations/services/object-storage';
 import { TransformationEraser } from '../src/modules/transformations/services/transformation-eraser';
 import { ensurePermission, insertGrant } from './support/rbac-sql';
 
@@ -71,6 +76,16 @@ interface Row {
   stored_file_key: string | null;
   stored_file_until: Date | null;
   storage_error_code: string | null;
+  lease_until: Date | null;
+}
+
+/** The unpatched `promote`, for tests that wrap it with a spy. */
+function realPromote(): (
+  this: LocalObjectStorage,
+  key: string,
+) => Promise<void> {
+  // eslint-disable-next-line @typescript-eslint/unbound-method
+  return LocalObjectStorage.prototype.promote;
 }
 
 describe('Saved transformation results (e2e)', () => {
@@ -522,6 +537,7 @@ describe('Saved transformation results (e2e)', () => {
         false,
       );
       expect(existsSync(join(storageDir, 'objects', key as string))).toBe(true);
+      expect(row.lease_until).toBeNull();
 
       item = (await history(userId)).json().items[0];
       expect(item).toMatchObject({
@@ -552,19 +568,23 @@ describe('Saved transformation results (e2e)', () => {
       const key = KEY('retry');
       await putStaged(key);
       const id = await seed(userId, 1, { status: 'pending', key });
-      const save = jest
-        .spyOn(LocalObjectStorage.prototype, 'save')
+      const promote = jest
+        .spyOn(LocalObjectStorage.prototype, 'promote')
         .mockRejectedValueOnce(new StorageUnavailableError());
 
       expect((await worker.uploadPending()).retried).toBeGreaterThanOrEqual(1);
-      expect((await rowOf(id)).storage_status).toBe('pending');
+      // The lease is given back, so the very next run may retry.
+      expect(await rowOf(id)).toMatchObject({
+        storage_status: 'pending',
+        lease_until: null,
+      });
       expect(existsSync(join(storageDir, 'pending', key))).toBe(true);
 
       await worker.uploadPending();
       const row = await rowOf(id);
       expect(row.storage_status).toBe('available');
       expect(row.stored_file_key).toBe(key);
-      expect(save.mock.calls.filter(([k]) => k === key)).toHaveLength(2);
+      expect(promote.mock.calls.filter(([k]) => k === key)).toHaveLength(2);
       expect(existsSync(join(storageDir, 'objects', key))).toBe(true);
 
       // Another run changes nothing.
@@ -597,6 +617,7 @@ describe('Saved transformation results (e2e)', () => {
         storage_status: 'error',
         storage_error_code: 'staging_missing',
         stored_file_until: null,
+        lease_until: null,
       });
       const body = (await history(userId)).body;
       expect(body).toContain('"storageStatus":"error"');
@@ -617,6 +638,215 @@ describe('Saved transformation results (e2e)', () => {
         storage_error_code: 'upload_timeout',
       });
       expect(existsSync(join(storageDir, 'pending', key))).toBe(false);
+    });
+  });
+
+  describe('upload queue shared by several instances', () => {
+    /** A second application instance: its own worker over the same database and store. */
+    const instance = (batch: number): StoredFileWorker => {
+      const shared = app.get(ConfigService);
+      return new StoredFileWorker(
+        app.db,
+        {
+          get: (name: string) =>
+            name === 'TRANSFORM_UPLOAD_BATCH_SIZE'
+              ? batch
+              : shared.get(name as 'TRANSFORM_UPLOAD_LEASE_MS'),
+        } as never,
+        app.get(StagingStore),
+        app.get(StoredFileCleaner),
+        app.get(TransformationAuditService),
+      );
+    };
+
+    const sleep = (ms: number) =>
+      new Promise((resolve) => setTimeout(resolve, ms));
+
+    const leaseOf = async (id: string): Promise<Date | null> =>
+      (await rowOf(id)).lease_until;
+
+    const untilLeased = async (id: string): Promise<void> => {
+      for (let i = 0; i < 100 && !(await leaseOf(id)); i++) await sleep(20);
+    };
+
+    async function seedStaged(userId: string, label: string, n: number) {
+      const key = KEY(label);
+      await putStaged(key, `bytes-of-${label}`);
+      return { key, id: await seed(userId, n, { status: 'pending', key }) };
+    }
+
+    it('two workers claiming at once never process the same row twice', async () => {
+      const userId = await createUser('race', userRole);
+      const rows = await Promise.all(
+        [0, 1, 2, 3, 4, 5].map((i) => seedStaged(userId, `race${i}`, 100 + i)),
+      );
+      const ours = new Set(rows.map((r) => r.key));
+
+      const inFlight = new Set<string>();
+      const seen: string[] = [];
+      const original = realPromote();
+      jest
+        .spyOn(LocalObjectStorage.prototype, 'promote')
+        .mockImplementation(async function (
+          this: LocalObjectStorage,
+          key: string,
+        ) {
+          if (ours.has(key)) {
+            // The same row must never be in progress in two workers.
+            expect(inFlight.has(key)).toBe(false);
+            inFlight.add(key);
+            seen.push(key);
+            await sleep(40);
+            inFlight.delete(key);
+          }
+          await original.call(this, key);
+        });
+
+      const [a, b] = await Promise.all([
+        instance(3).uploadPending(),
+        instance(3).uploadPending(),
+      ]);
+
+      expect([...seen].sort()).toEqual([...ours].sort());
+      expect(a.uploaded + b.uploaded).toBeGreaterThanOrEqual(6);
+      for (const { id, key } of rows) {
+        expect(await rowOf(id)).toMatchObject({
+          storage_status: 'available',
+          lease_until: null,
+        });
+        expect(existsSync(join(storageDir, 'pending', key))).toBe(false);
+        expect(existsSync(join(storageDir, 'objects', key))).toBe(true);
+      }
+    });
+
+    it('a leased row is skipped until its lease expires, then another instance finishes it; the stale worker cannot overwrite it', async () => {
+      const userId = await createUser('lease', userRole);
+      const { id, key } = await seedStaged(userId, 'lease', 120);
+
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const original = realPromote();
+      let calls = 0;
+      jest
+        .spyOn(LocalObjectStorage.prototype, 'promote')
+        .mockImplementation(async function (
+          this: LocalObjectStorage,
+          k: string,
+        ) {
+          if (k === key && calls++ === 0) await gate; // worker A stalls here
+          await original.call(this, k);
+        });
+
+      const workerA = instance(10);
+      const workerB = instance(10);
+      const runA = workerA.uploadPending();
+      await untilLeased(id);
+      const lease = await leaseOf(id);
+      expect(lease).not.toBeNull();
+      expect((lease as Date).getTime()).toBeGreaterThan(Date.now());
+
+      // Lease still valid: B leaves the row alone.
+      await workerB.uploadPending();
+      expect(calls).toBe(1);
+      expect((await rowOf(id)).storage_status).toBe('pending');
+
+      // A's lease runs out (A is stuck or dead): B takes over and finishes.
+      await app.db.query(
+        `UPDATE transformations SET lease_until = now() - interval '1 second' WHERE id = $1`,
+        [id],
+      );
+      const takeover = await workerB.uploadPending();
+      expect(takeover.uploaded).toBeGreaterThanOrEqual(1);
+      const done = await rowOf(id);
+      expect(done).toMatchObject({
+        storage_status: 'available',
+        lease_until: null,
+      });
+      expect(existsSync(join(storageDir, 'pending', key))).toBe(false);
+      expect(existsSync(join(storageDir, 'objects', key))).toBe(true);
+
+      // A wakes up: the staged copy is gone but the object exists (idempotent),
+      // and its completion no longer matches the lease, so nothing changes.
+      release();
+      const late = await runA;
+      expect(late.uploaded).toBe(0);
+      expect(late.retried).toBeGreaterThanOrEqual(1);
+      expect(await rowOf(id)).toEqual(done);
+      expect((await download(userId, id)).body).toBe('bytes-of-lease');
+    });
+
+    it('a stale worker cannot turn a row another instance finished into an error', async () => {
+      const userId = await createUser('stale', userRole);
+      const key = KEY('stale');
+      const id = await seed(userId, 121, { status: 'pending', key });
+
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      jest
+        .spyOn(LocalObjectStorage.prototype, 'promote')
+        .mockImplementation(async (k) => {
+          if (k === key) await gate;
+          throw new ObjectNotFoundError(); // neither staged nor stored
+        });
+
+      const run = instance(10).uploadPending();
+      await untilLeased(id);
+      // Another instance completed the row in the meantime.
+      await app.db.query(
+        `UPDATE transformations
+            SET storage_status = 'available', lease_until = NULL,
+                stored_file_until = now() + interval '1 day'
+          WHERE id = $1`,
+        [id],
+      );
+      release();
+      const result = await run;
+      expect(result.failed).toBe(0);
+      expect((await rowOf(id)).storage_status).toBe('available');
+    });
+
+    it('a valid lease is not claimed; an expired one is, and a temporary failure gives the new lease back', async () => {
+      const userId = await createUser('claim', userRole);
+      const { id } = await seedStaged(userId, 'claim', 122);
+      await app.db.query(
+        `UPDATE transformations SET lease_until = now() + interval '1 hour' WHERE id = $1`,
+        [id],
+      );
+      const promote = jest
+        .spyOn(LocalObjectStorage.prototype, 'promote')
+        .mockRejectedValue(new StorageUnavailableError());
+
+      await worker.uploadPending();
+      expect(promote).not.toHaveBeenCalled();
+      expect((await leaseOf(id))?.getTime()).toBeGreaterThan(
+        Date.now() + 3_000_000,
+      );
+
+      await app.db.query(
+        `UPDATE transformations SET lease_until = now() - interval '1 second' WHERE id = $1`,
+        [id],
+      );
+      await worker.uploadPending();
+      expect(promote).toHaveBeenCalledTimes(1);
+      expect(await rowOf(id)).toMatchObject({
+        storage_status: 'pending',
+        lease_until: null,
+      });
+    });
+
+    it('the database refuses a lease on a row that is not pending', async () => {
+      const userId = await createUser('chk', userRole);
+      const id = await seed(userId, 123, {
+        status: 'available',
+        key: KEY('chk'),
+        until: new Date(Date.now() + 86_400_000).toISOString(),
+      });
+      await expect(
+        app.db.query(
+          `UPDATE transformations SET lease_until = now() WHERE id = $1`,
+          [id],
+        ),
+      ).rejects.toThrow(/CHK_transformations_lease/);
     });
   });
 

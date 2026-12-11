@@ -205,3 +205,25 @@ describe('configValidationSchema (email change and storage cleanup)', () => {
     ).toBeUndefined();
   });
 });
+
+describe('configValidationSchema (upload lease)', () => {
+  it('defaults the upload lease to 60 seconds', () => {
+    const { error, value } = validate(valid());
+    expect(error).toBeUndefined();
+    expect((value as Record<string, unknown>).TRANSFORM_UPLOAD_LEASE_MS).toBe(
+      60_000,
+    );
+  });
+
+  it('accepts a configured lease and rejects one that is too short or not a number', () => {
+    expect(
+      validate({ ...valid(), TRANSFORM_UPLOAD_LEASE_MS: 120_000 }).error,
+    ).toBeUndefined();
+    expect(
+      validate({ ...valid(), TRANSFORM_UPLOAD_LEASE_MS: 500 }).error,
+    ).toBeDefined();
+    expect(
+      validate({ ...valid(), TRANSFORM_UPLOAD_LEASE_MS: 'soon' }).error,
+    ).toBeDefined();
+  });
+});

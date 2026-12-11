@@ -440,6 +440,7 @@ describe('File transformations foundation (e2e)', () => {
           'error_code',
           'id',
           'input_size',
+          'lease_until',
           'output_size',
           'source_format',
           'status',

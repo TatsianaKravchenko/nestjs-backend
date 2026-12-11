@@ -57,6 +57,14 @@ const bigintAsNumber = {
 // `available` rows by `stored_file_until`.
 @Index('IDX_transformations_storage_status', ['storageStatus'])
 @Index('IDX_transformations_stored_file_until', ['storedFileUntil'])
+// The upload worker claims the oldest `pending` rows (partial index: pending is a small slice).
+@Index('IDX_transformations_pending_claim', ['completedAt', 'id'], {
+  where: `"storage_status" = 'pending'`,
+})
+@Check(
+  'CHK_transformations_lease',
+  `"lease_until" IS NULL OR "storage_status" = 'pending'`,
+)
 @Check(
   'CHK_transformations_storage',
   `("storage_status" = 'not_requested' AND "stored_file_key" IS NULL AND "stored_file_until" IS NULL AND "storage_error_code" IS NULL) OR ("storage_status" = 'pending' AND "stored_file_key" IS NOT NULL AND "stored_file_until" IS NULL AND "storage_error_code" IS NULL) OR ("storage_status" = 'available' AND "stored_file_key" IS NOT NULL AND "stored_file_until" IS NOT NULL AND "storage_error_code" IS NULL) OR ("storage_status" = 'error' AND "stored_file_until" IS NULL AND "storage_error_code" IS NOT NULL)`,
@@ -131,6 +139,13 @@ export class Transformation {
 
   @Column({ name: 'stored_file_until', type: 'timestamptz', nullable: true })
   storedFileUntil!: Date | null;
+
+  /**
+   * Upload lease: while in the future, one worker instance owns the `pending`
+   * row. Set when claimed, cleared on every other transition; never exposed.
+   */
+  @Column({ name: 'lease_until', type: 'timestamptz', nullable: true })
+  leaseUntil!: Date | null;
 
   /** Short safe code of the last storage failure; never exposed. */
   @Column({

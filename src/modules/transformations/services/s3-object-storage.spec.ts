@@ -251,4 +251,121 @@ describe('S3ObjectStorage', () => {
       expect(send).not.toHaveBeenCalled();
     });
   });
+
+  describe('staging (pending/ prefix)', () => {
+    const input = (n: number) =>
+      (send.mock.calls[n] as [{ input: Record<string, string> }])[0].input;
+
+    it('stage uploads under pending/<key> in the shared bucket, not under the key', async () => {
+      uploadDone.mockResolvedValue({});
+      await storage.stage(KEY, source);
+      expect(uploadParams[0]).toMatchObject({
+        Bucket: SECRET_BUCKET,
+        Key: `pending/${KEY}`,
+      });
+      expect(uploadParams[0]).not.toHaveProperty('ACL');
+    });
+
+    it('stage rejects an invalid key without an upload', async () => {
+      await expect(storage.stage('../x', source)).rejects.toBeInstanceOf(
+        StoragePermanentError,
+      );
+      expect(uploadParams).toHaveLength(0);
+    });
+
+    it('stage failures map like save (permanent vs retryable)', async () => {
+      uploadDone.mockRejectedValueOnce(s3Error('AccessDenied', 403));
+      await expect(storage.stage(KEY, source)).rejects.toBeInstanceOf(
+        StoragePermanentError,
+      );
+      uploadDone.mockRejectedValueOnce(s3Error('SlowDown', 503));
+      await expect(storage.stage(KEY, source)).rejects.toBeInstanceOf(
+        StorageUnavailableError,
+      );
+      expect(uploadParams[0].Body.destroyed).toBe(true);
+    });
+
+    it('promote copies pending/<key> to <key> inside the bucket', async () => {
+      send.mockResolvedValue({});
+      await storage.promote(KEY);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(input(0)).toEqual({
+        Bucket: SECRET_BUCKET,
+        Key: KEY,
+        CopySource: `${SECRET_BUCKET}/pending/${KEY}`,
+      });
+    });
+
+    it('promote is idempotent: staged copy gone but the final object exists', async () => {
+      send
+        .mockRejectedValueOnce(s3Error('NoSuchKey', 404))
+        .mockResolvedValueOnce({});
+      await expect(storage.promote(KEY)).resolves.toBeUndefined();
+      expect(input(1)).toEqual({ Bucket: SECRET_BUCKET, Key: KEY });
+    });
+
+    it('promote reports ObjectNotFoundError when neither object exists', async () => {
+      send
+        .mockRejectedValueOnce(s3Error('NoSuchKey', 404))
+        .mockRejectedValueOnce(s3Error('NotFound', 404));
+      await expect(storage.promote(KEY)).rejects.toBeInstanceOf(
+        ObjectNotFoundError,
+      );
+    });
+
+    it('promote is unavailable when the existence check itself fails', async () => {
+      send
+        .mockRejectedValueOnce(s3Error('NoSuchKey', 404))
+        .mockRejectedValueOnce(s3Error('InternalError', 500));
+      await expect(storage.promote(KEY)).rejects.toBeInstanceOf(
+        StorageUnavailableError,
+      );
+    });
+
+    it('promote maps a refusal to permanent and an outage to unavailable, leaking nothing', async () => {
+      send.mockRejectedValueOnce(s3Error('AccessDenied', 403));
+      const refused = await storage.promote(KEY).catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(StoragePermanentError);
+      expect((refused as Error).message).not.toContain(SECRET_BUCKET);
+      send.mockRejectedValueOnce(s3Error('InternalError', 500));
+      await expect(storage.promote(KEY)).rejects.toBeInstanceOf(
+        StorageUnavailableError,
+      );
+      expect(JSON.stringify(errorLog.mock.calls)).not.toContain(SECRET_BUCKET);
+    });
+
+    it('a missing bucket on promote is permanent, not a missing staged copy', async () => {
+      send.mockRejectedValue(s3Error('NoSuchBucket', 404));
+      await expect(storage.promote(KEY)).rejects.toBeInstanceOf(
+        StoragePermanentError,
+      );
+      expect(send).toHaveBeenCalledTimes(1);
+    });
+
+    it('promote rejects an invalid key without a request', async () => {
+      await expect(storage.promote('../x')).rejects.toBeInstanceOf(
+        StoragePermanentError,
+      );
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('deleteStaged deletes pending/<key> only', async () => {
+      send.mockResolvedValue({});
+      await expect(storage.deleteStaged(KEY)).resolves.toBe('deleted');
+      expect(input(0)).toEqual({
+        Bucket: SECRET_BUCKET,
+        Key: `pending/${KEY}`,
+      });
+    });
+
+    it('deleteStaged: missing is not_found, failure is unavailable, bad key makes no request', async () => {
+      send.mockRejectedValueOnce(s3Error('NoSuchKey'));
+      await expect(storage.deleteStaged(KEY)).resolves.toBe('not_found');
+      send.mockRejectedValueOnce(s3Error('InternalError', 500));
+      await expect(storage.deleteStaged(KEY)).resolves.toBe('unavailable');
+      send.mockClear();
+      await expect(storage.deleteStaged('../x')).resolves.toBe('not_found');
+      expect(send).not.toHaveBeenCalled();
+    });
+  });
 });

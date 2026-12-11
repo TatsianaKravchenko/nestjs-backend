@@ -152,6 +152,8 @@ export interface Config {
   TRANSFORM_UPLOAD_BATCH_SIZE?: number;
   /** A copy still pending after this long becomes `error`. */
   TRANSFORM_UPLOAD_MAX_AGE_MS?: number;
+  /** How long a worker owns a claimed `pending` row before another may take it. */
+  TRANSFORM_UPLOAD_LEASE_MS?: number;
   TRANSFORM_STORED_FILE_CLEANUP_ENABLED?: boolean;
   TRANSFORM_STORED_FILE_CLEANUP_INTERVAL_MS?: number;
   TRANSFORM_STORED_FILE_CLEANUP_BATCH_SIZE?: number;

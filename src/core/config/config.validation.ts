@@ -294,7 +294,8 @@ export const configValidationSchema = Joi.object<Config>({
    * Saved transformation results (task 2.4). The driver picks the permanent
    * store: `local` (single-instance development, under TRANSFORM_STORAGE_DIR)
    * or `s3` (any S3-compatible service; objects stay private). Staged copies
-   * wait in TRANSFORM_STORAGE_DIR/pending for the upload worker.
+   * wait in the same store under `pending/` (local: TRANSFORM_STORAGE_DIR/pending)
+   * for the upload worker; use `s3` when running more than one instance.
    */
   TRANSFORM_STORAGE_DRIVER: Joi.string()
     .valid('local', 's3')
@@ -334,6 +335,15 @@ export const configValidationSchema = Joi.object<Config>({
     .min(1000)
     .optional()
     .default(60 * 60 * 1000),
+  /**
+   * How long a worker owns a claimed `pending` row. Must exceed the slowest
+   * expected upload; after it expires another instance may take the row over.
+   */
+  TRANSFORM_UPLOAD_LEASE_MS: Joi.number()
+    .integer()
+    .min(1000)
+    .optional()
+    .default(60 * 1000),
   TRANSFORM_STORED_FILE_CLEANUP_ENABLED: Joi.boolean().optional().default(true),
   TRANSFORM_STORED_FILE_CLEANUP_INTERVAL_MS: Joi.number()
     .integer()

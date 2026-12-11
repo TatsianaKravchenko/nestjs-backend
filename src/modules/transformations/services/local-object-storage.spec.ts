@@ -123,4 +123,79 @@ describe('LocalObjectStorage', () => {
     );
     expect(JSON.stringify(errorLog.mock.calls)).not.toContain('secret');
   });
+
+  describe('staging (pending/ directory)', () => {
+    const pending = (): string => join(dir as string, 'pending');
+
+    it('stage copies under pending/<key>, never under objects/', async () => {
+      await storage.stage(KEY, source);
+      expect(await readdir(pending())).toEqual([KEY]);
+      await expect(stat(join(objects(), KEY))).rejects.toBeDefined();
+    });
+
+    it('stage overwrites and leaves no partial file', async () => {
+      await storage.stage(KEY, source);
+      await storage.stage(KEY, source);
+      expect(await readdir(pending())).toEqual([KEY]);
+    });
+
+    it('stage rejects an invalid key and reports a failure without leaking the path', async () => {
+      await expect(storage.stage('../x', source)).rejects.toBeInstanceOf(
+        StoragePermanentError,
+      );
+      await expect(
+        storage.stage(KEY, join(base, 'missing.bin')),
+      ).rejects.toBeInstanceOf(StorageUnavailableError);
+      expect(JSON.stringify(errorLog.mock.calls)).not.toContain(base);
+    });
+
+    it('promote copies the staged object to its permanent key and keeps the staged copy', async () => {
+      await storage.stage(KEY, source);
+      await storage.promote(KEY);
+      expect(await readAll((await storage.read(KEY)).stream)).toBe('hello');
+      expect(await readdir(pending())).toEqual([KEY]);
+      expect(await readdir(objects())).toEqual([KEY]);
+    });
+
+    it('promote is idempotent once the staged copy was removed', async () => {
+      await storage.stage(KEY, source);
+      await storage.promote(KEY);
+      await storage.deleteStaged(KEY);
+      await expect(storage.promote(KEY)).resolves.toBeUndefined();
+      expect(await readAll((await storage.read(KEY)).stream)).toBe('hello');
+    });
+
+    it('promote without a staged copy or object is ObjectNotFoundError', async () => {
+      await expect(storage.promote(KEY)).rejects.toBeInstanceOf(
+        ObjectNotFoundError,
+      );
+      await expect(storage.promote('../x')).rejects.toBeInstanceOf(
+        StoragePermanentError,
+      );
+    });
+
+    it('promote reports a real failure as unavailable', async () => {
+      await mkdir(join(objects(), KEY), { recursive: true });
+      await storage.stage(KEY, source);
+      await expect(storage.promote(KEY)).rejects.toBeInstanceOf(
+        StorageUnavailableError,
+      );
+    });
+
+    it('deleteStaged removes only the staged copy', async () => {
+      await storage.stage(KEY, source);
+      await storage.save(KEY, source);
+      await expect(storage.deleteStaged(KEY)).resolves.toBe('deleted');
+      await expect(readdir(pending())).resolves.toEqual([]);
+      expect(await readdir(objects())).toEqual([KEY]);
+      await expect(storage.deleteStaged(KEY)).resolves.toBe('not_found');
+      await expect(storage.deleteStaged('../x')).resolves.toBe('not_found');
+    });
+
+    it('deleteStaged is unavailable on a real failure, without logging the key', async () => {
+      await mkdir(join(pending(), KEY), { recursive: true });
+      await expect(storage.deleteStaged(KEY)).resolves.toBe('unavailable');
+      expect(JSON.stringify(errorLog.mock.calls)).not.toContain(KEY);
+    });
+  });
 });

@@ -1,9 +1,7 @@
 import { Logger } from '@nestjs/common';
-import { mkdtemp, rm, writeFile } from 'fs/promises';
-import { tmpdir } from 'os';
-import { join } from 'path';
 
 import {
+  ObjectNotFoundError,
   StoragePermanentError,
   StorageUnavailableError,
 } from './object-storage';
@@ -21,6 +19,7 @@ const defaults = (): Record<string, unknown> => ({
   TRANSFORM_UPLOAD_INTERVAL_MS: 1000,
   TRANSFORM_UPLOAD_BATCH_SIZE: 2,
   TRANSFORM_UPLOAD_MAX_AGE_MS: 60 * 60 * 1000,
+  TRANSFORM_UPLOAD_LEASE_MS: 90_000,
   TRANSFORM_STORED_FILE_RETENTION_DAYS: 7,
   TRANSFORM_STORED_FILE_CLEANUP_ENABLED: true,
   TRANSFORM_STORED_FILE_CLEANUP_INTERVAL_MS: 5000,
@@ -29,14 +28,11 @@ const defaults = (): Record<string, unknown> => ({
 
 describe('StoredFileWorker', () => {
   const query = jest.fn();
-  const staging = { pathOf: jest.fn(), remove: jest.fn() };
+  const staging = { promote: jest.fn(), remove: jest.fn() };
   const cleaner = { remove: jest.fn() };
   const audit = { storage: jest.fn() };
-  const storage = { save: jest.fn() };
   const config = { get: (name: string) => settings[name] };
   let worker: StoredFileWorker;
-  let dir: string;
-  let stagedPath: string;
   let errorLog: jest.SpyInstance;
 
   const pending = (overrides: Record<string, unknown> = {}) => ({
@@ -45,6 +41,7 @@ describe('StoredFileWorker', () => {
     key: KEY,
     outputSize: '20',
     completedAt: new Date(NOW.getTime() - 1000),
+    leaseUntil: new Date('2026-04-01T00:01:00.000Z'),
     ...overrides,
   });
 
@@ -53,23 +50,12 @@ describe('StoredFileWorker', () => {
       sql.trimStart().startsWith('UPDATE'),
     );
 
-  beforeAll(async () => {
-    dir = await mkdtemp(join(tmpdir(), 'stored-file-worker-'));
-    stagedPath = join(dir, 'staged.bin');
-    await writeFile(stagedPath, 'hello');
-  });
-
-  afterAll(async () => {
-    await rm(dir, { recursive: true, force: true });
-  });
-
   beforeEach(() => {
     jest.resetAllMocks();
     for (const name of Object.keys(settings)) delete settings[name];
     Object.assign(settings, defaults());
-    staging.pathOf.mockReturnValue(stagedPath);
+    staging.promote.mockResolvedValue(undefined);
     staging.remove.mockResolvedValue(true);
-    storage.save.mockResolvedValue(undefined);
     errorLog = jest.spyOn(Logger.prototype, 'error').mockImplementation();
     worker = new StoredFileWorker(
       { query } as never,
@@ -77,7 +63,6 @@ describe('StoredFileWorker', () => {
       staging as never,
       cleaner as never,
       audit as never,
-      storage as never,
     );
   });
 
@@ -88,8 +73,16 @@ describe('StoredFileWorker', () => {
   });
 
   describe('uploadPending', () => {
-    it('selects pending rows oldest first, limited to the batch size', async () => {
-      query.mockResolvedValueOnce([]);
+    const LEASE = new Date('2026-04-01T00:01:00.000Z');
+    /** What TypeORM returns for UPDATE ... RETURNING. */
+    const updated = (rows: unknown[]): [unknown[], number] => [
+      rows,
+      rows.length,
+    ];
+    const claimed = (...rows: unknown[]) => updated(rows);
+
+    it('claims pending rows with FOR UPDATE SKIP LOCKED and a lease, limited to the batch', async () => {
+      query.mockResolvedValueOnce(claimed());
       await expect(worker.uploadPending(NOW)).resolves.toEqual({
         uploaded: 0,
         failed: 0,
@@ -97,12 +90,44 @@ describe('StoredFileWorker', () => {
       });
       const [sql, params] = query.mock.calls[0] as [string, unknown[]];
       expect(sql).toContain("storage_status = 'pending'");
+      expect(sql).toContain('lease_until IS NULL OR lease_until <= now()');
       expect(sql).toContain('ORDER BY completed_at ASC');
-      expect(params).toEqual([2]);
+      expect(sql).toContain('FOR UPDATE SKIP LOCKED');
+      expect(sql).toContain('SET lease_until');
+      expect(params).toEqual([2, 90_000]);
     });
 
-    it('uploads, marks available until now + retention days and removes the staged copy', async () => {
-      query.mockResolvedValueOnce([pending()]).mockResolvedValueOnce([{}]);
+    it('defaults the lease to 60 seconds', async () => {
+      delete settings.TRANSFORM_UPLOAD_LEASE_MS;
+      query.mockResolvedValueOnce(claimed());
+      await worker.uploadPending(NOW);
+      expect((query.mock.calls[0] as [string, number[]])[1]).toEqual([
+        2, 60_000,
+      ]);
+    });
+
+    it('works through the claimed rows oldest first', async () => {
+      query
+        .mockResolvedValueOnce(
+          claimed(
+            pending({ id: 'b', completedAt: new Date(NOW.getTime() - 10) }),
+            pending({ id: 'a', completedAt: new Date(NOW.getTime() - 20) }),
+          ),
+        )
+        .mockResolvedValue(updated([{}]));
+      await worker.uploadPending(NOW);
+      expect(staging.promote).toHaveBeenCalledTimes(2);
+      expect(
+        updates()
+          .slice(1)
+          .map(([, p]) => (p as string[])[0]),
+      ).toEqual(['a', 'b']);
+    });
+
+    it('promotes, marks available until now + retention days under its lease and removes the staged copy', async () => {
+      query
+        .mockResolvedValueOnce(claimed(pending()))
+        .mockResolvedValueOnce(updated([{ id: 'row-1' }]));
 
       await expect(worker.uploadPending(NOW)).resolves.toEqual({
         uploaded: 1,
@@ -110,11 +135,17 @@ describe('StoredFileWorker', () => {
         retried: 0,
       });
 
-      expect(storage.save).toHaveBeenCalledWith(KEY, stagedPath);
-      const [sql, params] = updates()[0];
+      expect(staging.promote).toHaveBeenCalledWith(KEY);
+      const [sql, params] = updates()[1];
       expect(sql).toContain("storage_status = 'available'");
       expect(sql).toContain("storage_status = 'pending'");
-      expect(params).toEqual(['row-1', new Date(NOW.getTime() + 7 * DAY_MS)]);
+      expect(sql).toContain('lease_until = NULL');
+      expect(sql).toContain('lease_until = $3');
+      expect(params).toEqual([
+        'row-1',
+        new Date(NOW.getTime() + 7 * DAY_MS),
+        LEASE,
+      ]);
       expect(staging.remove).toHaveBeenCalledWith(KEY);
       expect(audit.storage).toHaveBeenCalledWith(
         'log',
@@ -132,40 +163,44 @@ describe('StoredFileWorker', () => {
 
     it('omits the size when it is unknown', async () => {
       query
-        .mockResolvedValueOnce([pending({ outputSize: null })])
-        .mockResolvedValueOnce([{}]);
+        .mockResolvedValueOnce(claimed(pending({ outputSize: null })))
+        .mockResolvedValueOnce(updated([{}]));
       await worker.uploadPending(NOW);
       expect((audit.storage.mock.calls[0] as unknown[])[2]).not.toHaveProperty(
         'size',
       );
     });
 
-    it('is idempotent: a retry uploads again under the same key', async () => {
+    it('is idempotent: a retry promotes again under the same key', async () => {
       query
-        .mockResolvedValueOnce([pending()])
-        .mockResolvedValueOnce([{}])
-        .mockResolvedValueOnce([pending()])
-        .mockResolvedValueOnce([{}]);
+        .mockResolvedValueOnce(claimed(pending()))
+        .mockResolvedValueOnce(updated([{}]))
+        .mockResolvedValueOnce(claimed(pending()))
+        .mockResolvedValueOnce(updated([{}]));
       await worker.uploadPending(NOW);
       await worker.uploadPending(NOW);
-      expect(storage.save.mock.calls.map((c) => (c as string[])[0])).toEqual([
-        KEY,
-        KEY,
-      ]);
+      expect(staging.promote.mock.calls.map((c) => (c as string[])[0])).toEqual(
+        [KEY, KEY],
+      );
     });
 
-    it('a row that is no longer pending after the upload is counted as uploaded without touching staging or the audit', async () => {
-      query.mockResolvedValueOnce([pending()]).mockResolvedValueOnce([]);
+    it('a lost lease after the upload leaves the result to the new owner (no staging removal, no audit)', async () => {
+      query
+        .mockResolvedValueOnce(claimed(pending()))
+        .mockResolvedValueOnce(updated([]));
       await expect(worker.uploadPending(NOW)).resolves.toMatchObject({
-        uploaded: 1,
+        uploaded: 0,
+        retried: 1,
       });
       expect(staging.remove).not.toHaveBeenCalled();
       expect(audit.storage).not.toHaveBeenCalled();
     });
 
-    it('a missing staged copy is an error with staging_missing', async () => {
-      staging.pathOf.mockReturnValue(join(dir, 'does-not-exist'));
-      query.mockResolvedValueOnce([pending()]).mockResolvedValueOnce([{}]);
+    it('a missing staged copy is an error with staging_missing, clearing the lease', async () => {
+      staging.promote.mockRejectedValue(new ObjectNotFoundError());
+      query
+        .mockResolvedValueOnce(claimed(pending()))
+        .mockResolvedValueOnce(updated([{}]));
 
       await expect(worker.uploadPending(NOW)).resolves.toEqual({
         uploaded: 0,
@@ -173,8 +208,10 @@ describe('StoredFileWorker', () => {
         retried: 0,
       });
 
-      expect(storage.save).not.toHaveBeenCalled();
-      expect(updates()[0][1]).toEqual(['row-1', 'staging_missing']);
+      const [sql, params] = updates()[1];
+      expect(sql).toContain("storage_status = 'error'");
+      expect(sql).toContain('lease_until = NULL');
+      expect(params).toEqual(['row-1', 'staging_missing', LEASE]);
       expect(staging.remove).toHaveBeenCalledWith(KEY);
       expect(audit.storage).toHaveBeenCalledWith(
         'error',
@@ -186,39 +223,31 @@ describe('StoredFileWorker', () => {
       );
     });
 
-    it('a staged path that is a directory counts as missing', async () => {
-      staging.pathOf.mockReturnValue(dir);
-      query.mockResolvedValueOnce([pending()]).mockResolvedValueOnce([{}]);
-      await worker.uploadPending(NOW);
-      expect(updates()[0][1]).toEqual(['row-1', 'staging_missing']);
-    });
-
-    it('an invalid key (no staged path) is staging_missing', async () => {
-      staging.pathOf.mockReturnValue(null);
-      query.mockResolvedValueOnce([pending()]).mockResolvedValueOnce([{}]);
-      await worker.uploadPending(NOW);
-      expect(updates()[0][1]).toEqual(['row-1', 'staging_missing']);
-    });
-
-    it('a copy pending for too long is an error with upload_timeout, even if staged', async () => {
+    it('a copy pending for too long is an error with upload_timeout, without touching storage', async () => {
       query
-        .mockResolvedValueOnce([
-          pending({ completedAt: new Date(NOW.getTime() - 2 * 3600 * 1000) }),
-        ])
-        .mockResolvedValueOnce([{}]);
+        .mockResolvedValueOnce(
+          claimed(
+            pending({
+              completedAt: new Date(NOW.getTime() - 2 * 3600 * 1000),
+            }),
+          ),
+        )
+        .mockResolvedValueOnce(updated([{}]));
 
       await expect(worker.uploadPending(NOW)).resolves.toMatchObject({
         failed: 1,
       });
 
-      expect(storage.save).not.toHaveBeenCalled();
-      expect(updates()[0][1]).toEqual(['row-1', 'upload_timeout']);
+      expect(staging.promote).not.toHaveBeenCalled();
+      expect(updates()[1][1]).toEqual(['row-1', 'upload_timeout', LEASE]);
       expect(staging.remove).toHaveBeenCalledWith(KEY);
     });
 
-    it('when the row is no longer pending, the error path leaves staging alone and retries', async () => {
-      staging.pathOf.mockReturnValue(null);
-      query.mockResolvedValueOnce([pending()]).mockResolvedValueOnce([]);
+    it('an error for a row whose lease was lost is retried, not failed', async () => {
+      staging.promote.mockRejectedValue(new ObjectNotFoundError());
+      query
+        .mockResolvedValueOnce(claimed(pending()))
+        .mockResolvedValueOnce(updated([]));
       await expect(worker.uploadPending(NOW)).resolves.toMatchObject({
         failed: 0,
         retried: 1,
@@ -228,14 +257,16 @@ describe('StoredFileWorker', () => {
     });
 
     it('a permanent storage failure is an error with its code', async () => {
-      storage.save.mockRejectedValue(new StoragePermanentError('key'));
-      query.mockResolvedValueOnce([pending()]).mockResolvedValueOnce([{}]);
+      staging.promote.mockRejectedValue(new StoragePermanentError('key'));
+      query
+        .mockResolvedValueOnce(claimed(pending()))
+        .mockResolvedValueOnce(updated([{}]));
 
       await expect(worker.uploadPending(NOW)).resolves.toMatchObject({
         failed: 1,
       });
 
-      expect(updates()[0][1]).toEqual(['row-1', 'key']);
+      expect(updates()[1][1]).toEqual(['row-1', 'key', LEASE]);
       expect(staging.remove).toHaveBeenCalledWith(KEY);
       expect(audit.storage).toHaveBeenCalledWith(
         'error',
@@ -244,19 +275,11 @@ describe('StoredFileWorker', () => {
       );
     });
 
-    it('a permanent failure on a row that is no longer pending is retried, not failed', async () => {
-      storage.save.mockRejectedValue(new StoragePermanentError());
-      query.mockResolvedValueOnce([pending()]).mockResolvedValueOnce([]);
-      await expect(worker.uploadPending(NOW)).resolves.toMatchObject({
-        failed: 0,
-        retried: 1,
-      });
-      expect(staging.remove).not.toHaveBeenCalled();
-    });
-
-    it('a transient failure keeps the row pending and the staged copy', async () => {
-      storage.save.mockRejectedValue(new StorageUnavailableError());
-      query.mockResolvedValueOnce([pending()]);
+    it('a transient failure gives the lease back and keeps the staged copy', async () => {
+      staging.promote.mockRejectedValue(new StorageUnavailableError());
+      query
+        .mockResolvedValueOnce(claimed(pending()))
+        .mockResolvedValueOnce(updated([{}]));
 
       await expect(worker.uploadPending(NOW)).resolves.toEqual({
         uploaded: 0,
@@ -264,7 +287,10 @@ describe('StoredFileWorker', () => {
         retried: 1,
       });
 
-      expect(updates()).toHaveLength(0);
+      const [sql, params] = updates()[1];
+      expect(sql).toContain('SET lease_until = NULL');
+      expect(sql).toContain("storage_status = 'pending'");
+      expect(params).toEqual(['row-1', LEASE]);
       expect(staging.remove).not.toHaveBeenCalled();
       expect(audit.storage).toHaveBeenCalledWith(
         'warn',
@@ -277,20 +303,24 @@ describe('StoredFileWorker', () => {
     });
 
     it('treats any other storage error as transient', async () => {
-      storage.save.mockRejectedValue(new Error('weird'));
-      query.mockResolvedValueOnce([pending()]);
+      staging.promote.mockRejectedValue(new Error('weird'));
+      query
+        .mockResolvedValueOnce(claimed(pending()))
+        .mockResolvedValueOnce(updated([{}]));
       await expect(worker.uploadPending(NOW)).resolves.toMatchObject({
         retried: 1,
       });
     });
 
     it('processes every row of the batch independently', async () => {
-      storage.save
+      staging.promote
         .mockRejectedValueOnce(new StorageUnavailableError())
         .mockResolvedValueOnce(undefined);
       query
-        .mockResolvedValueOnce([pending({ id: 'a' }), pending({ id: 'b' })])
-        .mockResolvedValueOnce([{}]);
+        .mockResolvedValueOnce(
+          claimed(pending({ id: 'a' }), pending({ id: 'b' })),
+        )
+        .mockResolvedValue(updated([{}]));
       await expect(worker.uploadPending(NOW)).resolves.toEqual({
         uploaded: 1,
         failed: 0,
@@ -299,7 +329,7 @@ describe('StoredFileWorker', () => {
     });
 
     it('defaults the clock to now', async () => {
-      query.mockResolvedValueOnce([]);
+      query.mockResolvedValueOnce(claimed());
       await expect(worker.uploadPending()).resolves.toMatchObject({
         uploaded: 0,
       });

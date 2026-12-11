@@ -16,10 +16,12 @@ import {
 } from './object-storage';
 
 /**
- * Local-disk `ObjectStorage` under `<TRANSFORM_STORAGE_DIR>/objects`. For
- * single-instance development. A key that is not an opaque token never touches
- * the disk, so a key cannot leave the base directory. A write goes to a
- * temporary name first and is renamed, so a reader never sees half a file.
+ * Local-disk `ObjectStorage` under `<TRANSFORM_STORAGE_DIR>/objects`, with the
+ * staging area in `<TRANSFORM_STORAGE_DIR>/pending`. For single-instance
+ * development (use the S3 driver with several instances). A key that is not an
+ * opaque token never touches the disk, so a key cannot leave the base
+ * directory. A write goes to a temporary name first and is renamed, so a reader
+ * never sees half a file.
  */
 @Injectable()
 export class LocalObjectStorage implements ObjectStorage {
@@ -27,13 +29,18 @@ export class LocalObjectStorage implements ObjectStorage {
 
   constructor(private readonly config: ConfigService) {}
 
-  private dir(): string {
-    return join(
-      resolve(
-        this.config.get('TRANSFORM_STORAGE_DIR') || './storage/transformations',
-      ),
-      'objects',
+  private base(): string {
+    return resolve(
+      this.config.get('TRANSFORM_STORAGE_DIR') || './storage/transformations',
     );
+  }
+
+  private dir(): string {
+    return join(this.base(), 'objects');
+  }
+
+  private stagingDir(): string {
+    return join(this.base(), 'pending');
   }
 
   async save(key: string, sourcePath: string): Promise<void> {
@@ -47,6 +54,46 @@ export class LocalObjectStorage implements ObjectStorage {
     } catch (error) {
       await unlink(partial).catch(() => undefined);
       this.fail('save', error);
+      throw new StorageUnavailableError();
+    }
+  }
+
+  async stage(key: string, sourcePath: string): Promise<void> {
+    if (!STORAGE_KEY_PATTERN.test(key)) throw new StoragePermanentError('key');
+    const target = join(this.stagingDir(), key);
+    const partial = `${target}.part`;
+    try {
+      await mkdir(this.stagingDir(), { recursive: true });
+      await copyFile(sourcePath, partial);
+      await rename(partial, target);
+    } catch (error) {
+      await unlink(partial).catch(() => undefined);
+      this.fail('stage', error);
+      throw new StorageUnavailableError();
+    }
+  }
+
+  async promote(key: string): Promise<void> {
+    if (!STORAGE_KEY_PATTERN.test(key)) throw new StoragePermanentError('key');
+    const target = join(this.dir(), key);
+    const partial = `${target}.part`;
+    try {
+      await mkdir(this.dir(), { recursive: true });
+      await copyFile(join(this.stagingDir(), key), partial);
+      await rename(partial, target);
+    } catch (error) {
+      await unlink(partial).catch(() => undefined);
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        // The staged copy is gone: fine when an earlier attempt already promoted it.
+        const done = await stat(target).then(
+          (s) => s.isFile(),
+          () => false,
+        );
+        if (done) return;
+        throw new ObjectNotFoundError();
+      }
+      this.fail('promote', error);
       throw new StorageUnavailableError();
     }
   }
@@ -69,13 +116,25 @@ export class LocalObjectStorage implements ObjectStorage {
 
   async delete(key: string): Promise<ObjectDeleteResult> {
     if (!STORAGE_KEY_PATTERN.test(key)) return 'not_found';
+    return this.unlinkResult(join(this.dir(), key), 'delete');
+  }
+
+  async deleteStaged(key: string): Promise<ObjectDeleteResult> {
+    if (!STORAGE_KEY_PATTERN.test(key)) return 'not_found';
+    return this.unlinkResult(join(this.stagingDir(), key), 'delete_staged');
+  }
+
+  private async unlinkResult(
+    path: string,
+    operation: string,
+  ): Promise<ObjectDeleteResult> {
     try {
-      await unlink(join(this.dir(), key));
+      await unlink(path);
       return 'deleted';
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'ENOENT' || code === 'ENOTDIR') return 'not_found';
-      this.fail('delete', error);
+      this.fail(operation, error);
       return 'unavailable';
     }
   }
